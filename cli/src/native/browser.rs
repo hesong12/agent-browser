@@ -2927,7 +2927,7 @@ impl BrowserManager {
         files: &[String],
         ref_map: &RefMap,
         iframe_sessions: &HashMap<String, String>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, String> {
         let session_id = self.active_session_id()?;
 
         let (object_id, effective_session_id) =
@@ -2943,7 +2943,11 @@ impl BrowserManager {
             )
             .await?;
 
-        ensure_file_input(selector, &describe)?;
+        // Only an <input type=file> takes files directly; for anything else
+        // the caller goes through the file chooser the element opens.
+        if let Err(not_file_input) = ensure_file_input(selector, &describe) {
+            return Ok(Some(not_file_input));
+        }
 
         let backend_node_id = describe
             .get("node")
@@ -2962,7 +2966,7 @@ impl BrowserManager {
             )
             .await?;
 
-        Ok(())
+        Ok(None)
     }
 
     pub async fn add_script_to_evaluate(&self, source: &str) -> Result<String, String> {

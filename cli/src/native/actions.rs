@@ -215,6 +215,14 @@ pub enum BackendType {
     WebDriver,
 }
 
+/// A file chooser an agent click opened. Chrome handed it to us instead of
+/// showing the operating system's file window, which no CDP command can close.
+#[derive(Debug, Clone)]
+pub struct PendingFileChooser {
+    pub session_id: String,
+    pub backend_node_id: i64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PendingDialog {
     pub dialog_type: String,
@@ -823,6 +831,8 @@ pub struct DaemonState {
     /// Warning set by a handler for the response of the current command.
     /// Drained once when the response is assembled; never read from `data`.
     pending_action_warning: Option<String>,
+    /// The file chooser the last click opened, filled by the next `upload`.
+    pub pending_file_chooser: Option<PendingFileChooser>,
     /// A mouse button left logically down because a dialog opened between
     /// mousePressed and mouseReleased; released when the dialog is resolved.
     pub pending_pointer_release: Option<super::interaction::PendingRelease>,
@@ -1075,6 +1085,7 @@ impl DaemonState {
             pending_dialog: None,
             undelivered_wedge: None,
             pending_action_warning: None,
+            pending_file_chooser: None,
             pending_pointer_release: None,
             stream_client: None,
             stream_server: None,
@@ -9209,13 +9220,17 @@ async fn handle_click(
         .await?;
     }
 
-    let result = interaction::click(
+    let (result, file_chooser) = intercept_file_chooser(
         &mgr.client,
         &session_id,
-        &state.ref_map,
-        selector,
-        spec,
-        &state.iframe_sessions,
+        interaction::click(
+            &mgr.client,
+            &session_id,
+            &state.ref_map,
+            selector,
+            spec,
+            &state.iframe_sessions,
+        ),
     )
     .await?;
     record_click_animation(
@@ -9224,11 +9239,68 @@ async fn handle_click(
         &state.recording_state.shared_cursor,
     );
 
+    let file_chooser_opened = file_chooser.is_some();
+    state.pending_file_chooser = file_chooser;
     if result.dialog_opened {
         state.pending_pointer_release = result.pending_release;
         return Ok(json!({ "clicked": selector, "dialogOpened": true }));
     }
+    if file_chooser_opened {
+        return Ok(json!({ "clicked": selector, "fileChooserOpened": true }));
+    }
     Ok(json!({ "clicked": selector }))
+}
+
+/// Run `action` with Chrome's file chooser intercepted on `session_id` and
+/// return the chooser it opened, if any. Without interception a click on an
+/// upload control opens the operating system's file window, which stays on
+/// screen after `upload` has set the files, because no CDP command closes it.
+/// Interception covers only the agent's own action, so a person clicking the
+/// same control still gets the normal file window.
+async fn intercept_file_chooser<T>(
+    client: &CdpClient,
+    session_id: &str,
+    action: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<(T, Option<PendingFileChooser>), String> {
+    let mut events = client.subscribe();
+    client
+        .send_command(
+            "Page.setInterceptFileChooserDialog",
+            Some(json!({ "enabled": true })),
+            Some(session_id),
+        )
+        .await?;
+    let result = action.await;
+    // The page reports an opened chooser before it answers this command, so
+    // the event is already in `events` once it returns.
+    let disabled = client
+        .send_command(
+            "Page.setInterceptFileChooserDialog",
+            Some(json!({ "enabled": false })),
+            Some(session_id),
+        )
+        .await;
+    let mut chooser = None;
+    loop {
+        match events.try_recv() {
+            Ok(event) if event.method == "Page.fileChooserOpened" => {
+                if let (Some(session_id), Some(backend_node_id)) = (
+                    event.session_id,
+                    event.params.get("backendNodeId").and_then(Value::as_i64),
+                ) {
+                    chooser = Some(PendingFileChooser {
+                        session_id,
+                        backend_node_id,
+                    });
+                }
+            }
+            Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+            Err(_) => break,
+        }
+    }
+    let result = result?;
+    disabled?;
+    Ok((result, chooser))
 }
 
 async fn handle_fill(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -11948,6 +12020,7 @@ pub(crate) fn upload_files(cmd: &Value) -> Vec<String> {
 }
 
 async fn handle_upload(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let pending_chooser = state.pending_file_chooser.take();
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let selector = cmd
         .get("selector")
@@ -11957,8 +12030,41 @@ async fn handle_upload(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
     let files = upload_files(cmd);
 
     let warning = check_upload_files(&files, upload_browser_is_remote(state))?;
-    mgr.upload_files(selector, &files, &state.ref_map, &state.iframe_sessions)
+    let not_file_input = mgr
+        .upload_files(selector, &files, &state.ref_map, &state.iframe_sessions)
         .await?;
+    if let Some(not_file_input) = not_file_input {
+        // A button or drop zone that opens a file chooser: use the chooser the
+        // last click opened, or click it now to open one.
+        let chooser = match pending_chooser {
+            Some(chooser) => chooser,
+            None => {
+                let session_id = mgr.active_session_id()?.to_string();
+                intercept_file_chooser(
+                    &mgr.client,
+                    &session_id,
+                    interaction::click(
+                        &mgr.client,
+                        &session_id,
+                        &state.ref_map,
+                        selector,
+                        ClickSpec::default(),
+                        &state.iframe_sessions,
+                    ),
+                )
+                .await?
+                .1
+                .ok_or(not_file_input)?
+            }
+        };
+        mgr.client
+            .send_command(
+                "DOM.setFileInputFiles",
+                Some(json!({ "files": files, "backendNodeId": chooser.backend_node_id })),
+                Some(&chooser.session_id),
+            )
+            .await?;
+    }
     if let Some(warning) = warning {
         state.push_action_warning(&warning);
     }
