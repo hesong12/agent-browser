@@ -9329,6 +9329,7 @@ async fn handle_fill(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         &state.ref_map,
         selector,
         &state.iframe_sessions,
+        state.timeout_ms(cmd),
     )
     .await?;
     let outcome = Box::pin(forms::fill(&mut control, value)).await?;
@@ -9371,6 +9372,7 @@ async fn handle_type(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         &state.ref_map,
         selector,
         &state.iframe_sessions,
+        state.timeout_ms(cmd),
     )
     .await?;
     let outcome = Box::pin(forms::type_text(&mut control, text, clear, delay)).await?;
@@ -9507,6 +9509,7 @@ async fn handle_select(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
         &state.ref_map,
         selector,
         &state.iframe_sessions,
+        state.timeout_ms(cmd),
     )
     .await?;
     let outcome = forms::select(&mut control, &values, by).await;
@@ -9572,6 +9575,7 @@ async fn handle_check(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         &state.ref_map,
         selector,
         &state.iframe_sessions,
+        state.timeout_ms(cmd),
     )
     .await?;
     let outcome = Box::pin(forms::set_checked(&mut control, true)).await?;
@@ -9592,6 +9596,7 @@ async fn handle_uncheck(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
         &state.ref_map,
         selector,
         &state.iframe_sessions,
+        state.timeout_ms(cmd),
     )
     .await?;
     let outcome = Box::pin(forms::set_checked(&mut control, false)).await?;
@@ -9897,7 +9902,12 @@ async fn wait_for_selector(
     timeout_ms: u64,
 ) -> Result<(), String> {
     let check_fn = selector_state_expression(selector, state);
-    poll_until_true(client, session_id, &check_fn, timeout_ms).await
+    match poll_until_true(client, session_id, &check_fn, timeout_ms).await {
+        Err(err) if state != "detached" && state != "hidden" => {
+            Err(super::element::selector_miss(client, None, session_id, err, selector).await)
+        }
+        waited => waited,
+    }
 }
 
 async fn wait_for_url(mgr: &BrowserManager, pattern: &str, timeout_ms: u64) -> Result<(), String> {
@@ -9927,7 +9937,90 @@ async fn wait_for_text(
         "(document.body.innerText || '').includes({})",
         serde_json::to_string(text).unwrap_or_default()
     );
-    poll_until_true(client, session_id, &check_fn, timeout_ms).await
+    let Err(err) = poll_until_true(client, session_id, &check_fn, timeout_ms).await else {
+        return Ok(());
+    };
+    Err(with_seen(
+        client,
+        None,
+        session_id,
+        &HashMap::new(),
+        err,
+        text,
+        PAGE_TEXTS,
+    )
+    .await)
+}
+
+/// What a locator miss or timeout reports about the page: `miss`, then the
+/// page's entries of `kind` closest to `target` (20 with the total), read by
+/// `list_fn` (`(doc) => string[]`) in the document the locator looked in. Every
+/// miss on a selector, text, label, role or attribute the caller supplied goes
+/// through here, so the caller can correct its guess instead of guessing again.
+pub(super) async fn with_seen(
+    client: &super::cdp::client::CdpClient,
+    frame_id: Option<&str>,
+    session_id: &str,
+    iframe_sessions: &HashMap<String, String>,
+    miss: String,
+    target: &str,
+    (kind, list_fn): (&str, &str),
+) -> String {
+    let body = format!(
+        r#"(doc) => Array.from(new Set(({list_fn})(doc).map(t => (t || '').replace(/\s+/g, ' ').trim()).filter(t => t)))"#
+    );
+    let seen = eval_body_in_active_frame(client, frame_id, session_id, iframe_sessions, &body)
+        .await
+        .map(|v| string_array(Some(&v)))
+        .unwrap_or_default();
+    if seen.is_empty() {
+        return miss;
+    }
+    format!(
+        "{}. {} seen: {}",
+        miss.trim_end_matches('.'),
+        kind,
+        closest_names(target, &seen)
+    )
+}
+
+/// The page's visible text lines.
+pub(super) const PAGE_TEXTS: (&str, &str) = (
+    "Texts",
+    r#"(doc) => (doc.body ? doc.body.innerText : '').split('\n')"#,
+);
+
+/// Selectors that identify the page's rendered elements: ids, roles, names,
+/// aria-labels and data attributes.
+pub(super) const PAGE_SELECTORS: (&str, &str) = (
+    "Selectors",
+    r#"(doc) => Array.from(doc.querySelectorAll('*')).filter(el => el.getClientRects().length).flatMap(el =>
+        (el.id ? ['#' + CSS.escape(el.id)] : []).concat(Array.from(el.attributes)
+            .filter(a => a.value && a.value.length <= 100 && (['role', 'name', 'aria-label'].includes(a.name) || (a.name.startsWith('data-') && a.name !== 'data-agent-browser-located')))
+            .map(a => '[' + a.name + '=' + JSON.stringify(a.value) + ']')))"#,
+);
+
+/// The page's labels and aria-labels.
+const PAGE_LABELS: (&str, &str) = (
+    "Labels",
+    r#"(doc) => Array.from(doc.querySelectorAll('label'), el => el.textContent).concat(Array.from(doc.querySelectorAll('[aria-label]'), el => el.getAttribute('aria-label')))"#,
+);
+
+/// The explicit roles on the page.
+const PAGE_ROLES: (&str, &str) = (
+    "Roles",
+    r#"(doc) => Array.from(doc.querySelectorAll('[role]'), el => el.getAttribute('role'))"#,
+);
+
+fn string_array(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 async fn wait_for_function(
@@ -10004,7 +10097,18 @@ async fn wait_for_selector_in_frame(
             return Ok(());
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err(format!("Wait timed out after {}ms", timeout_ms));
+            let err = format!("Wait timed out after {}ms", timeout_ms);
+            if state == "detached" || state == "hidden" {
+                return Err(err);
+            }
+            return Err(super::element::selector_miss(
+                client,
+                Some(frame_id),
+                host_session,
+                err,
+                selector,
+            )
+            .await);
         }
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
     }
@@ -11181,6 +11285,9 @@ pub(crate) fn resolve_download_dest(path_str: &str) -> Result<(PathBuf, PathBuf)
     let download_dir = download_dir
         .canonicalize()
         .map_err(|e| format!("Failed to resolve download directory: {}", e))?;
+    // On Windows canonicalize returns the \\?\ form, and Chrome cancels every
+    // download whose folder is spelled with it.
+    let download_dir = strip_verbatim_prefix(download_dir);
     let dest = download_dir.join(
         raw_dest
             .file_name()
@@ -11592,6 +11699,9 @@ async fn handle_pdf(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
 
     let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data)
         .map_err(|e| format!("Failed to decode PDF: {}", e))?;
+    if let Some(parent) = std::path::Path::new(&save_path).parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Failed to save PDF: {}", e))?;
+    }
     std::fs::write(&save_path, &bytes).map_err(|e| format!("Failed to save PDF: {}", e))?;
 
     Ok(json!({ "path": save_path }))
@@ -13398,7 +13508,7 @@ async fn handle_frame(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
             let entry = state
                 .ref_map
                 .get(&ref_id)
-                .ok_or_else(|| format!("Unknown ref: {}", ref_id))?;
+                .ok_or_else(|| state.ref_map.unknown_ref_error(&ref_id))?;
             super::element::ensure_ref_document_current(
                 &mgr.client,
                 &session_id,
@@ -13446,15 +13556,25 @@ async fn handle_frame(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
             return Ok(json!({ "frame": label }));
         }
 
-        let (object_id, elem_session) = super::element::query_selector_object_in_frame(
+        let found = super::element::query_selector_object_in_frame(
             &mgr.client,
             &session_id,
             state.active_frame_id.as_deref(),
             sel,
             &state.iframe_sessions,
         )
-        .await?
-        .ok_or("Could not find frame for selector")?;
+        .await?;
+        let Some((object_id, elem_session)) = found else {
+            return Err(super::element::selector_miss_in_frame(
+                &mgr.client,
+                state.active_frame_id.as_deref(),
+                &session_id,
+                &state.iframe_sessions,
+                format!("Could not find frame for selector '{sel}'"),
+                sel,
+            )
+            .await);
+        };
 
         let describe = mgr
             .client
@@ -13652,6 +13772,7 @@ async fn execute_subaction(
                 &state.ref_map,
                 selector,
                 &state.iframe_sessions,
+                state.timeout_ms(cmd),
             )
             .await?;
             let outcome = Box::pin(forms::fill(&mut control, value)).await?;
@@ -13664,6 +13785,7 @@ async fn execute_subaction(
                 &state.ref_map,
                 selector,
                 &state.iframe_sessions,
+                state.timeout_ms(cmd),
             )
             .await?;
             let outcome = Box::pin(forms::set_checked(&mut control, true)).await?;
@@ -13817,6 +13939,8 @@ async fn handle_presentational_getbyrole(
             "No element found: {}",
             build_role_selector(role, name, exact)
         ),
+        role,
+        PAGE_ROLES,
     )
     .await
 }
@@ -13828,25 +13952,34 @@ async fn run_marked_locator_subaction(
     state: &mut DaemonState,
     locate_body: &str,
     not_found_err: String,
+    target: &str,
+    seen: (&str, &str),
 ) -> Result<Value, String> {
     let wrapped_locate = format!(
         "(root) => {{ root.querySelectorAll('[data-agent-browser-located]').forEach(el => el.removeAttribute('data-agent-browser-located')); return ({locate_body})(root); }}"
     );
-    let located = {
-        let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
-        let top_session = mgr.active_session_id()?.to_string();
-        eval_body_in_active_frame(
-            mgr,
+    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+    let top_session = mgr.active_session_id()?.to_string();
+    let located = eval_body_in_active_frame(
+        &mgr.client,
+        state.active_frame_id.as_deref(),
+        &top_session,
+        &state.iframe_sessions,
+        &wrapped_locate,
+    )
+    .await?;
+
+    if !located.as_bool().unwrap_or(false) {
+        return Err(with_seen(
+            &mgr.client,
             state.active_frame_id.as_deref(),
             &top_session,
             &state.iframe_sessions,
-            &wrapped_locate,
+            not_found_err,
+            target,
+            seen,
         )
-        .await?
-    };
-
-    if !located.as_bool().unwrap_or(false) {
-        return Err(not_found_err);
+        .await);
     }
 
     let selector = "[data-agent-browser-located='true']";
@@ -13860,7 +13993,7 @@ async fn run_marked_locator_subaction(
             if let Ok(top_session) = mgr.active_session_id() {
                 let top_session = top_session.to_string();
                 let _ = eval_body_in_active_frame(
-                    mgr,
+                    &mgr.client,
                     state.active_frame_id.as_deref(),
                     &top_session,
                     &state.iframe_sessions,
@@ -13880,7 +14013,7 @@ async fn run_marked_locator_subaction(
 /// contentDocument (as element resolution does); an OOPIF has its own session
 /// where `document` is already the frame document.
 async fn eval_body_in_active_frame(
-    mgr: &BrowserManager,
+    client: &super::cdp::client::CdpClient,
     frame_id: Option<&str>,
     top_session: &str,
     iframe_sessions: &HashMap<String, String>,
@@ -13888,16 +14021,11 @@ async fn eval_body_in_active_frame(
 ) -> Result<Value, String> {
     match frame_id {
         Some(fid) => {
-            let host_session = super::element::find_frame_host_session(
-                &mgr.client,
-                top_session,
-                fid,
-                iframe_sessions,
-            )
-            .await?;
+            let host_session =
+                super::element::find_frame_host_session(client, top_session, fid, iframe_sessions)
+                    .await?;
             if iframe_sessions.get(fid).map(String::as_str) == Some(host_session.as_str()) {
-                let res: super::cdp::types::EvaluateResult = mgr
-                    .client
+                let res: super::cdp::types::EvaluateResult = client
                     .send_command_typed(
                         "Runtime.evaluate",
                         &super::cdp::types::EvaluateParams {
@@ -13911,10 +14039,8 @@ async fn eval_body_in_active_frame(
                 return Ok(res.result.value.unwrap_or(Value::Null));
             }
             let ctx_id =
-                super::element::create_frame_isolated_world(&mgr.client, &host_session, fid)
-                    .await?;
-            let res = mgr
-                .client
+                super::element::create_frame_isolated_world(client, &host_session, fid).await?;
+            let res = client
                 .send_command(
                     "Runtime.evaluate",
                     Some(serde_json::json!({
@@ -13933,8 +14059,7 @@ async fn eval_body_in_active_frame(
                 .unwrap_or(Value::Null))
         }
         None => {
-            let res: super::cdp::types::EvaluateResult = mgr
-                .client
+            let res: super::cdp::types::EvaluateResult = client
                 .send_command_typed(
                     "Runtime.evaluate",
                     &super::cdp::types::EvaluateParams {
@@ -14049,6 +14174,56 @@ pub(crate) fn normalize_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The names a miss saw, closest to the requested name first: those sharing
+/// more of its words lead, otherwise page order is kept. A page header's names
+/// come first in page order, so without this a long page shows only them.
+/// Words split at punctuation and camelCase too, so a guessed selector such as
+/// `[data-id="relatedActionsMenu"]` ranks the page's `relatedActions…` first.
+fn closest_names(target: &str, names: &[String]) -> String {
+    const SHOWN: usize = 20;
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut prev_lower = false;
+    for c in target.chars().chain(std::iter::once(' ')) {
+        if !c.is_alphanumeric() || (prev_lower && c.is_uppercase()) {
+            if word.chars().count() > 1 && !words.contains(&word) {
+                words.push(word.clone());
+            }
+            word.clear();
+        }
+        if c.is_alphanumeric() {
+            word.extend(c.to_lowercase());
+        }
+        prev_lower = c.is_lowercase() || c.is_numeric();
+    }
+    let mut ranked: Vec<(usize, &String)> = names
+        .iter()
+        .map(|n| {
+            let name = normalize_ws(n).to_lowercase();
+            (
+                words.iter().filter(|w| name.contains(w.as_str())).count(),
+                n,
+            )
+        })
+        .collect();
+    ranked.sort_by_key(|(shared, _)| std::cmp::Reverse(*shared));
+    let shown: Vec<String> = ranked
+        .iter()
+        .take(SHOWN)
+        .map(|(_, n)| format!("\"{}\"", n))
+        .collect();
+    if names.len() > SHOWN {
+        format!(
+            "{} (closest {} of {})",
+            shown.join(", "),
+            SHOWN,
+            names.len()
+        )
+    } else {
+        shown.join(", ")
+    }
+}
+
 /// Match a role and (optional) accessible name against the AX tree, mirroring
 /// Playwright's getByRole semantics: role values are compared case-insensitively
 /// after AX-to-ARIA normalization; accessible names are whitespace-normalized on
@@ -14070,6 +14245,7 @@ pub(crate) fn find_ax_node_by_role(
     let mut names_set: HashSet<String> = HashSet::new();
     let mut role_match_count: usize = 0;
     let target_role = normalize_ax_role(role);
+    let mut roles_seen: Vec<String> = Vec::new();
 
     for node in nodes {
         if node.ignored.unwrap_or(false) {
@@ -14077,7 +14253,11 @@ pub(crate) fn find_ax_node_by_role(
         }
 
         let node_role = super::element::extract_ax_string(&node.role);
-        if normalize_ax_role(&node_role) != target_role {
+        let normalized = normalize_ax_role(&node_role);
+        if normalized != target_role {
+            if !normalized.is_empty() && !roles_seen.contains(&normalized) {
+                roles_seen.push(normalized);
+            }
             continue;
         }
 
@@ -14125,31 +14305,31 @@ pub(crate) fn find_ax_node_by_role(
     // typo'd name without a blind retry.
     if let Some(target_name) = name {
         if !names_seen.is_empty() {
-            let shown: Vec<String> = names_seen
-                .iter()
-                .take(5)
-                .map(|n| format!("\"{}\"", n))
-                .collect();
-            let more = if names_seen.len() > 5 { ", ..." } else { "" };
             let (plural, verb) = if role_match_count == 1 {
                 ("", "has")
             } else {
                 ("s", "have")
             };
             return Err(format!(
-                "{count} element{plural} {verb} role \"{role}\", but none match name \"{target_name}\". Names seen: {shown}{more}",
+                "{count} element{plural} {verb} role \"{role}\", but none match name \"{target_name}\". Names seen: {shown}",
                 count = role_match_count,
                 plural = plural,
                 verb = verb,
                 role = role,
                 target_name = target_name,
-                shown = shown.join(", "),
-                more = more,
+                shown = closest_names(target_name, &names_seen),
             ));
         }
     }
 
     let desc = build_role_selector(role, name, exact);
+    if role_match_count == 0 && !roles_seen.is_empty() {
+        return Err(format!(
+            "No element found: {}. Roles seen: {}",
+            desc,
+            closest_names(role, &roles_seen)
+        ));
+    }
     Err(format!("No element found: {}", desc))
 }
 
@@ -14262,11 +14442,27 @@ async fn handle_semantic_locator(
         ),
     };
 
+    let attribute_values = |kind, attr| {
+        (
+            kind,
+            format!("(doc) => Array.from(doc.querySelectorAll('[{attr}]'), el => el.getAttribute('{attr}'))"),
+        )
+    };
+    let (kind, list_fn) = match strategy {
+        "label" => (PAGE_LABELS.0, PAGE_LABELS.1.to_string()),
+        "placeholder" => attribute_values("Placeholders", "placeholder"),
+        "alttext" => attribute_values("Alt texts", "alt"),
+        "title" => attribute_values("Titles", "title"),
+        "testid" => attribute_values("Test ids", "data-testid"),
+        _ => (PAGE_TEXTS.0, PAGE_TEXTS.1.to_string()),
+    };
     run_marked_locator_subaction(
         cmd,
         state,
         &locate_body,
         format!("No element found by {} '{}'", strategy, value),
+        value,
+        (kind, &list_fn),
     )
     .await
 }
@@ -14339,10 +14535,14 @@ async fn handle_nth(cmd: &Value, state: &mut DaemonState) -> Result<Value, Strin
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
-        return Err(format!(
-            "No element at index {} for selector '{}'",
-            index, selector
-        ));
+        return Err(super::element::selector_miss(
+            &mgr.client,
+            None,
+            &session_id,
+            format!("No element at index {} for selector '{}'", index, selector),
+            selector,
+        )
+        .await);
     }
 
     let located = "[data-agent-browser-located='true']";
@@ -14611,7 +14811,15 @@ async fn handle_multiselect(cmd: &Value, state: &DaemonState) -> Result<Value, S
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
-        return Err(format!("No element found: {selector}"));
+        let session_id = mgr.active_session_id()?;
+        return Err(super::element::selector_miss(
+            &mgr.client,
+            None,
+            session_id,
+            format!("No element found: {selector}"),
+            selector,
+        )
+        .await);
     }
     if let Some((code, message)) = forms::select_failure(&result, &values, by) {
         return Err(match code {
@@ -14772,6 +14980,15 @@ async fn handle_waitfordownload(cmd: &Value, state: &mut DaemonState) -> Result<
     }
     // A bad destination must not consume the download, so a retry can claim it.
     move_download(&saved, path_str).inspect_err(|_| state.downloads.release(&record.guid))
+}
+
+/// `\\?\C:\x` as `C:\x`; any other path unchanged.
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path,
+    }
 }
 
 /// Returns the file Chrome saved for `guid` in `download_dir`.
@@ -18501,6 +18718,23 @@ mod tests {
         assert!(state.firefox.is_none());
     }
 
+    #[test]
+    fn a_windows_verbatim_download_folder_is_spelled_plainly() {
+        use std::path::PathBuf;
+        assert_eq!(
+            super::strip_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\a\Downloads")),
+            PathBuf::from(r"C:\Users\a\Downloads")
+        );
+        assert_eq!(
+            super::strip_verbatim_prefix(PathBuf::from("/tmp/x")),
+            PathBuf::from("/tmp/x")
+        );
+        assert_eq!(
+            super::strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\host\share")),
+            PathBuf::from(r"\\?\UNC\host\share")
+        );
+    }
+
     /// Serves `Browser.getVersion` on one fixed `ws://` address for any number
     /// of connections and counts the calls.
     async fn version_server() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
@@ -19766,6 +20000,31 @@ mod tests {
         assert!(err.contains("Nope"));
         assert!(err.contains("\"Skills\""));
         assert!(err.contains("\"Experience\""));
+    }
+
+    #[test]
+    fn find_ax_node_by_role_name_miss_lists_closest_names_first() {
+        let mut nodes: Vec<_> = (0..30i64)
+            .map(|i| ax_node("button", &format!("Header {i}"), Some(i), false))
+            .collect();
+        nodes.push(ax_node(
+            "button",
+            "Related Actions for Security",
+            Some(100),
+            false,
+        ));
+
+        let err = find_ax_node_by_role(&nodes, "button", Some("Security Actions Menu"), false)
+            .expect_err("no button has that name");
+        assert!(
+            err.contains("Names seen: \"Related Actions for Security\", \"Header 0\""),
+            "the closest name must lead, then page order: {err}"
+        );
+        assert!(err.contains("(closest 20 of 31)"), "cap and total: {err}");
+        assert!(
+            !err.contains("\"Header 19\""),
+            "only 20 names are shown: {err}"
+        );
     }
 
     #[test]

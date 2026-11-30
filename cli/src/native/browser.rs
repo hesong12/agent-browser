@@ -469,6 +469,11 @@ pub fn to_ai_friendly_error(error: &str) -> String {
             "{detail}. Verify the selector, role, or name is correct and the element exists in the DOM."
         );
     }
+    // A miss that lists what the page has is already the answer; the broad
+    // checks below would replace that list with generic advice.
+    if lower.contains(" seen: ") {
+        return error.to_string();
+    }
     if lower.contains("strict mode violation") {
         return "Element matched multiple results. Use a more specific selector.".to_string();
     }
@@ -1333,6 +1338,19 @@ impl BrowserManager {
         self.client
             .send_command_no_params("Runtime.enable", Some(session_id))
             .await?;
+        // Keep DOM focus events synchronous even when the person's desktop
+        // focus is elsewhere. Otherwise the first key can activate a field
+        // whose focus handler replaces it, losing that input. Chromium's
+        // native focus emulation avoids bringing the person's window forward.
+        // Other CDP engines may not support this optional domain command.
+        let _ = self
+            .client
+            .send_command(
+                "Emulation.setFocusEmulationEnabled",
+                Some(json!({ "enabled": true })),
+                Some(session_id),
+            )
+            .await;
         self.client
             .send_command_no_params("Network.enable", Some(session_id))
             .await?;
@@ -1608,6 +1626,14 @@ impl BrowserManager {
         self.client
             .send_command_no_params("Runtime.enable", None)
             .await?;
+        let _ = self
+            .client
+            .send_command(
+                "Emulation.setFocusEmulationEnabled",
+                Some(json!({ "enabled": true })),
+                None,
+            )
+            .await;
         let _ = self
             .client
             .send_command_no_params("Runtime.runIfWaitingForDebugger", None)
@@ -2324,6 +2350,12 @@ impl BrowserManager {
 
         self.apply_keep(&session_id, current, false).await?;
         let entered = async {
+            if keep == TabKeep::Frozen {
+                // Every page gets focus emulation when it is attached, and an
+                // emulated page reports itself visible. A tab the caller
+                // freezes does without it.
+                self.apply_keep(&session_id, TabKeep::Live, false).await?;
+            }
             if keep == TabKeep::Frozen && !self.wait_until_hidden(&session_id).await? {
                 return Err(format!(
                     "Tab {tab} is visible; only a tab hidden behind another tab can be frozen"
@@ -2338,6 +2370,7 @@ impl BrowserManager {
                 Ok(result)
             }
             Err(error) => {
+                let _ = self.apply_keep(&session_id, TabKeep::Live, true).await;
                 if self.apply_keep(&session_id, current, true).await.is_err() {
                     self.tab_keep.remove(&target_id);
                 }
@@ -3205,6 +3238,12 @@ impl BrowserManager {
             Some(ref path) => {
                 json!({ "behavior": "allow", "downloadPath": path, "eventsEnabled": true })
             }
+            // A host that wants every download to be approved first turns the
+            // browser's own saving off; `download` still saves, to the file the
+            // caller names, and puts this back afterwards.
+            None if std::env::var_os("AGENT_BROWSER_DENY_DOWNLOADS").is_some() => {
+                json!({ "behavior": "deny", "eventsEnabled": true })
+            }
             None => json!({ "behavior": "default", "eventsEnabled": true }),
         };
         let _ = self
@@ -3678,6 +3717,62 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    #[ignore]
+    async fn e2e_background_page_has_focus_before_keyboard_input() {
+        let mut manager = BrowserManager::launch(
+            LaunchOptions {
+                headless: false,
+                executable_path: std::env::var("AGENT_BROWSER_EXECUTABLE_PATH").ok(),
+                args: vec!["--no-startup-window".to_string()],
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        manager
+            .navigate(
+                "data:text/html,<input id=search><script>window.focusEvents=[];search.onfocus=()=>focusEvents.push('focus');search.oninput=()=>focusEvents.push('input')</script>",
+                WaitUntil::Load,
+            )
+            .await
+            .unwrap();
+        // Keep the controlled page in the background, as when a person is
+        // working in another window. Keyboard input must not be what first
+        // activates its focus handlers.
+        manager.tab_new(None, None).await.unwrap();
+        manager.bring_to_front().await.unwrap();
+        manager.active_page_index = 0;
+        let focused = manager.evaluate("document.hasFocus()", None).await.unwrap();
+        let session_id = manager.active_session_id().unwrap().to_string();
+        let refs = RefMap::new();
+        let frames = HashMap::new();
+        let mut control = super::super::interaction::CdpControl::resolve(
+            &manager.client,
+            &session_id,
+            &refs,
+            "#search",
+            &frames,
+            super::super::actions::DaemonState::new().default_timeout_ms,
+        )
+        .await
+        .unwrap();
+        let fill = super::super::forms::fill(&mut control, "query").await;
+        drop(control);
+        let result = manager
+            .evaluate("({value:search.value, events:focusEvents})", None)
+            .await
+            .unwrap();
+        manager.close().await.unwrap();
+        assert_eq!(focused, json!(true));
+        fill.unwrap();
+        assert_eq!(
+            result,
+            json!({"value":"query", "events":["focus", "input", "input"]})
+        );
+    }
 
     #[test]
     fn cdp_port_address_needs_an_explicit_port() {

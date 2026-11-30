@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use super::cdp::client::CdpClient;
 use super::cdp::types::{AXNode, AXProperty, AXValue, GetFullAXTreeResult};
-use super::element::{normalize_ax_role, resolve_ax_session, RefMap};
+use super::element::{normalize_ax_role, resolve_ax_session, selector_miss, RefMap};
 
 #[cfg(test)]
 mod document_identity_regressions {
@@ -526,10 +526,46 @@ async fn take_snapshot_inner(
         });
 
         if roots.is_empty() {
-            return Err(format!(
-                "No accessibility node found for selector '{}'",
-                options.selector.as_deref().unwrap_or("")
-            ));
+            let selector = options.selector.as_deref().unwrap_or("");
+            let mut message = format!(
+                "Selector '{}' matched an element with nothing accessible in it.",
+                selector
+            );
+            // A modal can leave the matched page in the DOM but outside the
+            // accessibility tree. Report the scopes that tree exposes now;
+            // DOM selector suggestions can point back at the inactive page.
+            let mut scopes = Vec::new();
+            for node in &tree_nodes {
+                if matches!(
+                    node.role.as_str(),
+                    "dialog"
+                        | "alertdialog"
+                        | "main"
+                        | "region"
+                        | "navigation"
+                        | "search"
+                        | "banner"
+                        | "complementary"
+                        | "contentinfo"
+                        | "form"
+                ) {
+                    let scope = if node.name.is_empty() {
+                        node.role.clone()
+                    } else {
+                        format!("{} {}", node.role, serde_json::json!(node.name))
+                    };
+                    if !scopes.contains(&scope) {
+                        scopes.push(scope);
+                    }
+                }
+            }
+            if !scopes.is_empty() {
+                message.push_str(&format!(
+                    " Current accessible scopes: {}.",
+                    scopes.join("; ")
+                ));
+            }
+            return Err(message);
         }
         roots
     } else {
@@ -1155,13 +1191,19 @@ async fn resolve_selector_backend_ids(
             .unwrap_or("");
         return Err(format!("Invalid selector '{}': {}", selector, detail));
     }
-    let array_id = evaluated["result"]["objectId"]
-        .as_str()
-        .ok_or_else(|| format!("Selector '{}' did not match any element", selector))?;
-
-    let matches = array_element_object_ids(client, session_id, array_id).await?;
+    let matches = match evaluated["result"]["objectId"].as_str() {
+        Some(array_id) => array_element_object_ids(client, session_id, array_id).await?,
+        None => Vec::new(),
+    };
     if matches.is_empty() {
-        return Err(format!("Selector '{}' did not match any element", selector));
+        return Err(selector_miss(
+            client,
+            None,
+            session_id,
+            format!("Selector '{}' did not match any element", selector),
+            selector,
+        )
+        .await);
     }
 
     // Request the full DOM subtree (depth: -1), including shadow roots

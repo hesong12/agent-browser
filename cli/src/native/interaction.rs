@@ -8,7 +8,7 @@ use super::element::{
     document_gone, place_object_click_point, resolve_element_center, resolve_element_object_id,
     session_viewport_offset, target_frame_id, RefMap,
 };
-use super::forms::{CallError, FormControl};
+use super::forms::{CallError, FormControl, Settled};
 use super::pointer::{ClickSpec, Modifiers, MouseButton};
 
 /// Outcome of a click. `dialog_opened` is true if a JavaScript dialog opened
@@ -176,6 +176,8 @@ pub(crate) struct CdpControl<'a> {
     frame_id: Option<String>,
     session: String,
     object_id: String,
+    /// How long a page may take to focus the field it expands.
+    timeout_ms: u64,
 }
 
 impl<'a> CdpControl<'a> {
@@ -186,6 +188,7 @@ impl<'a> CdpControl<'a> {
         ref_map: &'a RefMap,
         target: &'a str,
         iframe_sessions: &'a HashMap<String, String>,
+        timeout_ms: u64,
     ) -> Result<Self, String> {
         let (object_id, session) =
             resolve_element_object_id(client, page_session, ref_map, target, iframe_sessions)
@@ -200,6 +203,7 @@ impl<'a> CdpControl<'a> {
             frame_id,
             session,
             object_id,
+            timeout_ms,
         })
     }
 
@@ -208,10 +212,11 @@ impl<'a> CdpControl<'a> {
         js: &str,
         args: Vec<Value>,
         by_value: bool,
+        wait: std::time::Duration,
     ) -> Result<EvaluateResult, CallError> {
         let result: EvaluateResult = self
             .client
-            .send_command_typed(
+            .send_command_typed_with_wait(
                 "Runtime.callFunctionOn",
                 &CallFunctionOnParams {
                     function_declaration: js.to_string(),
@@ -228,6 +233,7 @@ impl<'a> CdpControl<'a> {
                     await_promise: Some(true),
                 },
                 Some(&self.session),
+                wait,
             )
             .await
             .map_err(cdp_error)?;
@@ -263,12 +269,16 @@ impl FormControl for CdpControl<'_> {
     }
 
     async fn call(&mut self, js: &str, args: Vec<Value>) -> Result<Value, CallError> {
-        let result = self.call_function(js, args, true).await?;
+        let result = self
+            .call_function(js, args, true, std::time::Duration::ZERO)
+            .await?;
         Ok(result.result.value.unwrap_or(Value::Null))
     }
 
     async fn bind(&mut self, js: &str) -> Result<(), CallError> {
-        let result = self.call_function(js, Vec::new(), false).await?;
+        let result = self
+            .call_function(js, Vec::new(), false, std::time::Duration::ZERO)
+            .await?;
         if let Some(object_id) = result.result.object_id {
             self.object_id = object_id;
         }
@@ -340,6 +350,29 @@ impl FormControl for CdpControl<'_> {
         .await
         .map_err(cdp_error)?;
         Ok((x + offset.0, y + offset.1))
+    }
+
+    async fn settle(&mut self, js: &str, value: Value) -> Result<Settled, CallError> {
+        let result = self
+            .call_function(
+                js,
+                vec![serde_json::json!(self.timeout_ms), value],
+                false,
+                std::time::Duration::from_millis(self.timeout_ms),
+            )
+            .await?
+            .result;
+        if let Some(object_id) = result.object_id {
+            self.object_id = object_id;
+            return Ok(Settled::Replaced);
+        }
+        Ok(
+            if result.value.as_ref().and_then(Value::as_str) == Some("same") {
+                Settled::Same
+            } else {
+                Settled::Lost
+            },
+        )
     }
 }
 
@@ -841,7 +874,7 @@ pub async fn dispatch_event(
             "Runtime.callFunctionOn",
             &CallFunctionOnParams {
                 function_declaration: js,
-                object_id: Some(object_id),
+                object_id: Some(object_id.clone()),
                 arguments: None,
                 return_by_value: Some(true),
                 await_promise: Some(false),

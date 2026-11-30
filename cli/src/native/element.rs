@@ -42,6 +42,26 @@ impl RefMap {
         }
     }
 
+    /// The reply for a ref that is not in the latest snapshot: each snapshot
+    /// replaces the refs of the one before, so a ref from an earlier snapshot
+    /// (or one the snapshot never held) does not resolve.
+    pub fn unknown_ref_error(&self, ref_id: &str) -> String {
+        let numbers: Vec<usize> = self
+            .map
+            .keys()
+            .filter_map(|k| k.strip_prefix('e')?.parse().ok())
+            .collect();
+        match (numbers.iter().min(), numbers.iter().max()) {
+            (Some(low), Some(high)) => format!(
+                "Unknown ref: {ref_id}. The latest snapshot holds {} refs (e{low} to e{high}); a ref from an earlier snapshot, or from a snapshot scoped or filtered to leave this element out, is not valid. Take a new snapshot and use the refs it lists.",
+                numbers.len()
+            ),
+            _ => format!(
+                "Unknown ref: {ref_id}. The session holds no refs. Take a snapshot and use the refs it lists."
+            ),
+        }
+    }
+
     pub fn add(
         &mut self,
         ref_id: String,
@@ -525,9 +545,17 @@ async fn resolve_object_in_same_process_frame(
             Some(host_session),
         )
         .await?;
-    extract_object_id_checking_exception(client, host_session, &result)
-        .await?
-        .ok_or_else(|| format!("Element not found in the selected frame: {}", selector))
+    match extract_object_id_checking_exception(client, host_session, &result).await? {
+        Some(object_id) => Ok(object_id),
+        None => Err(selector_miss(
+            client,
+            Some(frame_id),
+            host_session,
+            format!("Element not found in the selected frame: {}", selector),
+            selector,
+        )
+        .await),
+    }
 }
 
 const STALE_DOCUMENT_MARKER: &str = "is from a document that is no longer loaded";
@@ -701,7 +729,7 @@ pub async fn resolve_element_center(
     if let Some(ref_id) = parse_ref(selector_or_ref) {
         let entry = ref_map
             .get(&ref_id)
-            .ok_or_else(|| format!("Unknown ref: {}", ref_id))?;
+            .ok_or_else(|| ref_map.unknown_ref_error(&ref_id))?;
         ensure_ref_document_current(client, session_id, &ref_id, entry, iframe_sessions).await?;
         let point = resolve_ref_center(
             client,
@@ -970,7 +998,7 @@ pub async fn resolve_element_object_id(
     if let Some(ref_id) = parse_ref(selector_or_ref) {
         let entry = ref_map
             .get(&ref_id)
-            .ok_or_else(|| format!("Unknown ref: {}", ref_id))?;
+            .ok_or_else(|| ref_map.unknown_ref_error(&ref_id))?;
         ensure_ref_document_current(client, session_id, &ref_id, entry, iframe_sessions).await?;
         let object =
             resolve_ref_object_id(client, session_id, entry, &ref_id, iframe_sessions).await;
@@ -995,10 +1023,16 @@ pub async fn resolve_element_object_id(
                     Some(host_session.as_str()),
                 )
                 .await?;
-            let object_id = result
-                .result
-                .object_id
-                .ok_or_else(|| format!("Element not found: {}", selector_or_ref))?;
+            let Some(object_id) = result.result.object_id else {
+                return Err(selector_miss(
+                    client,
+                    None,
+                    &host_session,
+                    format!("Element not found: {}", selector_or_ref),
+                    selector_or_ref,
+                )
+                .await);
+            };
             return Ok((object_id, host_session));
         }
         let object_id =
@@ -1020,10 +1054,16 @@ pub async fn resolve_element_object_id(
         )
         .await?;
 
-    let object_id = result
-        .result
-        .object_id
-        .ok_or_else(|| format!("Element not found: {}", selector_or_ref))?;
+    let Some(object_id) = result.result.object_id else {
+        return Err(selector_miss(
+            client,
+            None,
+            session_id,
+            format!("Element not found: {}", selector_or_ref),
+            selector_or_ref,
+        )
+        .await);
+    };
     Ok((object_id, session_id.to_string()))
 }
 
@@ -1305,7 +1345,23 @@ pub(crate) const BLOCKER_AT_JS: &str = r#"(doc, el, x, y, rejectInteractiveDesce
         if (anchored && anchored !== hit)
             desc += ' inside ' + anchored.tagName.toLowerCase() + '#' + anchored.id;
     }
-    return desc;
+    // What the covering element is, so the caller can tell a dialog or banner
+    // from an ordinary wrapper without another round trip.
+    const said = (hit.getAttribute('aria-label') || '').trim();
+    const role = hit.getAttribute('role');
+    let more = '';
+    if (role) more += ' role=' + role;
+    if (said) more += ' aria-label="' + said.slice(0, 60) + '"';
+    else {
+        const text = (hit.innerText || hit.textContent || '').replace(/\s+/g, ' ').trim();
+        if (text) more += ' text="' + text.slice(0, 60) + '"';
+    }
+    const dialog = hit.closest ? hit.closest('[role=dialog],[role=alertdialog],[aria-modal=true]') : null;
+    if (dialog) {
+        const title = (dialog.getAttribute('aria-label') || '').trim().slice(0, 60);
+        more += ' in a dialog' + (title ? ' "' + title + '"' : '');
+    }
+    return more ? desc + '\n' + more.trim() : desc;
 }"#;
 
 const CLICK_POINT_JS: &str = r#"(async (el, doc) => {
@@ -1388,7 +1444,8 @@ const CLICK_POINT_JS: &str = r#"(async (el, doc) => {
 pub(crate) const ACTIONABILITY_JS: &str = r#"(el, inView) => {
     try {
         const rect = el.getBoundingClientRect();
-        if ((rect.width <= 0 && rect.height <= 0) || ['hidden', 'collapse'].includes(el.ownerDocument.defaultView.getComputedStyle(el).visibility)) return 'not visible';
+        if (rect.width <= 0 && rect.height <= 0) return 'not visible (it has no size on the page: hidden, collapsed or not rendered yet)';
+        if (['hidden', 'collapse'].includes(el.ownerDocument.defaultView.getComputedStyle(el).visibility)) return 'not visible (visibility is hidden)';
         if (el.disabled || el.matches(':disabled')) return 'disabled';
         if (!inView) return 'outside the viewport';
     } catch (e) {}
@@ -1445,14 +1502,68 @@ async fn resolve_by_selector(
 
     match (x, y) {
         (Some(x), Some(y)) => Ok((x, y)),
-        _ => Err(format!("Element not found: {}", selector)),
+        _ => Err(selector_miss(
+            client,
+            None,
+            session_id,
+            format!("Element not found: {}", selector),
+            selector,
+        )
+        .await),
     }
 }
 
+/// A selector miss with the page's selectors closest to the one asked for.
+/// `frame_id` is a same-process frame under `session_id`; a cross-process
+/// frame is its own session.
+pub(super) async fn selector_miss(
+    client: &CdpClient,
+    frame_id: Option<&str>,
+    session_id: &str,
+    miss: String,
+    selector: &str,
+) -> String {
+    selector_miss_in_frame(
+        client,
+        frame_id,
+        session_id,
+        &HashMap::new(),
+        miss,
+        selector,
+    )
+    .await
+}
+
+pub(super) async fn selector_miss_in_frame(
+    client: &CdpClient,
+    frame_id: Option<&str>,
+    session_id: &str,
+    iframe_sessions: &HashMap<String, String>,
+    miss: String,
+    selector: &str,
+) -> String {
+    super::actions::with_seen(
+        client,
+        frame_id,
+        session_id,
+        iframe_sessions,
+        miss,
+        selector,
+        super::actions::PAGE_SELECTORS,
+    )
+    .await
+}
+
 pub(crate) fn intercepted_error(target: &str, blocker: &str) -> String {
+    let (tag, what) = blocker.split_once('\n').unwrap_or((blocker, ""));
+    let what = if what.is_empty() {
+        String::new()
+    } else {
+        format!(" ({what})")
+    };
     format!(
-        "Element '{}' is covered by <{}> at its click point, so the input would land on that element instead. Dismiss or interact with the covering element first (it is often a dialog, banner, or sticky header).",
-        target, blocker
+        "Element '{}' is covered by <{}>{} at its click point, so the input would land on that element instead. Dismiss or interact with the covering element first (it is often a dialog, banner, or sticky header).",
+        target, tag, what
     )
 }
 

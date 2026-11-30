@@ -324,6 +324,190 @@ pub(crate) trait FormControl {
     /// Presses the bound element with the pointer and returns where, refusing
     /// an element another one covers.
     async fn click(&mut self) -> Result<(f64, f64), CallError>;
+    /// Runs `js` with the engine's focus wait in milliseconds and `value`, and
+    /// says where focus settled. An engine that cannot tell supplies nothing,
+    /// and the delivery checks that depend on it are skipped.
+    async fn settle(&mut self, js: &str, value: Value) -> Result<Settled, CallError> {
+        let _ = (js, value);
+        Ok(Settled::Unsupported)
+    }
+}
+
+/// Where focus was once the page had reacted to the target receiving it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Settled {
+    Unsupported,
+    Same,
+    /// Bound to the one equivalent control the page put in the target's place.
+    Replaced,
+    Lost,
+}
+
+/// Focusing a collapsed control can synchronously detach it and leave BODY
+/// active until the page focuses its expanded control. Observe the render and
+/// any pending focus event before sending keys; never focus a replacement here.
+const SETTLE_JS: &str = concat!(
+    r#"async function(timeout, value) {"#,
+    editor_js!(),
+    r#"
+        await new Promise(resolve => this.ownerDocument.defaultView.requestAnimationFrame(resolve));
+        if (this.isConnected) {
+            // Anything but a field that takes text may forward focus to one.
+            if ((!isTextControl(this) || this.readOnly) && !isEditor(this)) return 'same';
+            const active = this.getRootNode().activeElement;
+            if (active === this) return 'same';
+            return isEditor(this) && active && (active.contains(this) || this.contains(active)) ? 'same' : null;
+        }
+        const doc = this.ownerDocument;
+        const before = value === null ? this.value : value;
+        const equivalent = () => {
+            if (!isTextControl(this) || !this.id) return null;
+            const matches = doc.querySelectorAll('#' + CSS.escape(this.id));
+            if (matches.length !== 1) return null;
+            const candidate = matches[0];
+            if (candidate.tagName !== this.tagName || candidate.type !== this.type ||
+                candidate.value !== before ||
+                ['role', 'name', 'aria-label', 'aria-labelledby'].some(
+                    name => candidate.getAttribute(name) !== this.getAttribute(name)
+                )) return null;
+            return candidate;
+        };
+        const candidate = equivalent();
+        if (!candidate) return null;
+        if (doc.activeElement === candidate) return candidate;
+        if (doc.activeElement && doc.activeElement !== doc.body &&
+            doc.activeElement !== doc.documentElement) return null;
+        return new Promise(resolve => {
+            const finish = target => {
+                doc.removeEventListener('focusin', onFocus, true);
+                clearTimeout(timer);
+                resolve(target);
+            };
+            const onFocus = () => {
+                const current = equivalent();
+                finish(current && doc.activeElement === current ? current : null);
+            };
+            doc.addEventListener('focusin', onFocus, true);
+            const timer = setTimeout(() => finish(null), timeout);
+        });
+    }"#
+);
+
+/// Whether the text about to be sent still goes to this field: clearing it may
+/// have moved focus on or removed it. `expected` is what the field holds once
+/// `text` replaced the selection, where the browser says what is selected.
+const READY_JS: &str = concat!(
+    r#"function(text, cleared) {"#,
+    editor_js!(),
+    r#"
+        if (!this.isConnected) return { lost: true };
+        if (!isTextControl(this) || this.readOnly) return { lost: false };
+        if (cleared && text === '') return { lost: this.value !== '' };
+        if (this.getRootNode().activeElement !== this) return { lost: true };
+        if (typeof this.value !== 'string' || typeof this.selectionStart !== 'number' ||
+            typeof this.selectionEnd !== 'number' || /[\r\n\t]/.test(text)) return { lost: false };
+        return {
+            lost: false,
+            expected: this.value.slice(0, this.selectionStart) + text + this.value.slice(this.selectionEnd),
+            value: this.type === 'password' ? null : this.value,
+        };
+    }"#
+);
+
+/// Inserted text goes to whatever the page has focused, not to the element
+/// that was asked for. A page may replace or blur a field the moment it is
+/// edited, so the text goes nowhere. An element the page blurs after accepting
+/// the text (a field that moves on after its last digit) still holds it, so it
+/// counts as reached. A field the page rewrites is left to the warnings.
+/// A replacement can also receive a fill. Accept that observed delivery only
+/// for a unique same-ID control with the same type and naming attributes and
+/// the exact requested value; never redirect or repeat input here.
+/// Type may append to existing text or replace a selection, so matching its
+/// argument alone cannot prove the requested edit on a replacement.
+const REACHED_JS: &str = concat!(
+    r#"function(expected, before, exact, allowReplacement) {"#,
+    editor_js!(),
+    r#"
+        if (!this.isConnected) {
+            if (!allowReplacement) return false;
+            const doc = this.ownerDocument;
+            const active = doc.activeElement;
+            if (!this.id || !active || active.id !== this.id ||
+                active.tagName !== this.tagName || active.type !== this.type ||
+                doc.querySelectorAll('#' + CSS.escape(this.id)).length !== 1) return false;
+            if (['role', 'name', 'aria-label', 'aria-labelledby'].some(
+                name => active.getAttribute(name) !== this.getAttribute(name)
+            )) return false;
+            return active.value === expected;
+        }
+        if (isTextControl(this)) {
+            if (this.readOnly) return true;
+            if (exact && expected !== null) return this.value === expected;
+            return this.getRootNode().activeElement === this || this.value !== (before ?? '');
+        }
+        if (!isEditor(this)) return true;
+        const active = this.getRootNode().activeElement;
+        if (active && (active.contains(this) || this.contains(active))) return true;
+        return !!this.textContent;
+    }"#
+);
+
+fn text_target_lost(target: &str) -> CallError {
+    CallError::Failed(format!(
+        "The page replaced or unfocused {target} when it was focused, so the text did not go into that field. Take a new snapshot and check the field that is on the page now."
+    ))
+}
+
+/// Waits for the page to react to the focus and binds to the control that has
+/// it; a field the page replaced with something else or unfocused is refused.
+async fn settle_focus(
+    control: &mut impl FormControl,
+    before: &FormProbe,
+) -> Result<Settled, CallError> {
+    // The probe does not read passwords.
+    let value = match &before.value {
+        Some(value) if !before.password => json!(value),
+        _ => Value::Null,
+    };
+    match control.settle(SETTLE_JS, value).await {
+        Ok(Settled::Lost) | Err(CallError::Threw) => Err(text_target_lost(control.target())),
+        result => result,
+    }
+}
+
+/// Refuses to send text to a field that lost focus, and returns what it will
+/// hold and what it holds now.
+async fn ready_for_text(
+    control: &mut impl FormControl,
+    text: &str,
+    cleared: bool,
+) -> Result<(Option<String>, Option<String>), CallError> {
+    let page = match control
+        .call(READY_JS, vec![json!(text), json!(cleared)])
+        .await
+    {
+        Ok(page) => page,
+        Err(CallError::Threw) => return Err(text_target_lost(control.target())),
+        Err(error) => return Err(error),
+    };
+    if page.get("lost").and_then(Value::as_bool) != Some(false) {
+        return Err(text_target_lost(control.target()));
+    }
+    let field = |key: &str| page.get(key).and_then(Value::as_str).map(str::to_string);
+    Ok((field("expected"), field("value")))
+}
+
+/// Fails when the text was sent but the page shows it did not go into the
+/// field. A document that is gone cannot answer and is left to the read after.
+async fn ensure_text_reached(
+    control: &mut impl FormControl,
+    args: Vec<Value>,
+) -> Result<(), CallError> {
+    match control.call(REACHED_JS, args).await {
+        Ok(Value::Bool(false)) => Err(text_target_lost(control.target())),
+        Err(CallError::Dialog) => Err(CallError::Dialog),
+        _ => Ok(()),
+    }
 }
 
 /// Runs a check that only reads the page. A script that throws cannot answer,
@@ -771,8 +955,24 @@ async fn fill_steps(control: &mut impl FormControl, value: &str) -> Result<FormO
     }
 
     focus_target(control, "filled", true).await?;
+    let settled = settle_focus(control, &before).await?;
     clear_control(control, "filled").await?;
-    control.insert_text(value).await?;
+    if settled == Settled::Unsupported {
+        control.insert_text(value).await?;
+    } else {
+        ready_for_text(control, value, true).await?;
+        if !value.is_empty() {
+            control.insert_text(value).await?;
+            // A page that rewrites its own field is warned about below; a
+            // replacement has to show it took the text.
+            let exact = settled == Settled::Replaced && before.max_length < 0;
+            ensure_text_reached(
+                control,
+                vec![json!(value), json!(""), json!(exact), json!(true)],
+            )
+            .await?;
+        }
+    }
 
     let read = read_after(probe(control)).await?;
     let warning = match &read {
@@ -821,6 +1021,11 @@ async fn type_steps(
         "typed into"
     };
     focus_target(control, verb, clear || !keys_only).await?;
+    let settled = if clear || !keys_only {
+        settle_focus(control, &before).await?
+    } else {
+        Settled::Unsupported
+    };
     if clear {
         clear_control(control, verb).await?;
     }
@@ -832,7 +1037,20 @@ async fn type_steps(
         ..before
     };
 
-    control.type_text(text, delay_ms).await?;
+    if settled == Settled::Unsupported {
+        control.type_text(text, delay_ms).await?;
+    } else {
+        let (expected, held) = ready_for_text(control, text, clear).await?;
+        if !text.is_empty() {
+            control.type_text(text, delay_ms).await?;
+            let exact = settled == Settled::Replaced && before.max_length < 0;
+            ensure_text_reached(
+                control,
+                vec![json!(expected), json!(held), json!(exact), json!(false)],
+            )
+            .await?;
+        }
+    }
 
     let after = match read_after(probe(control)).await? {
         AfterRead::Value(after) => after,
