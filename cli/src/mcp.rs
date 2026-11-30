@@ -856,8 +856,10 @@ fn tools() -> Vec<Value> {
             json!({
                 "url": { "type": "string", "description": "URL to open. Omit to launch about:blank." },
                 "headed": { "type": "boolean", "description": "Show the browser window. Explicit true/false overrides AGENT_BROWSER_HEADED and config; omit to use those defaults." },
-                "webgpu": { "type": "boolean", "description": "Enable WebGPU (SwiftShader software Vulkan on Linux; no GPU required). Explicit true/false overrides AGENT_BROWSER_WEBGPU and config; omit to use those defaults." }
-                ,"webmcp": { "type": "boolean", "description": "Enable experimental WebMCP support. Defaults to true for locally launched Chrome; set false to pass --no-webmcp." }
+                "webgpu": { "type": "boolean", "description": "Enable WebGPU (SwiftShader software Vulkan on Linux; no GPU required). Explicit true/false overrides AGENT_BROWSER_WEBGPU and config; omit to use those defaults." },
+                "webmcp": { "type": "boolean", "description": "Enable experimental WebMCP support. Defaults to true for locally launched Chrome; set false to pass --no-webmcp." },
+                "snapshot": { "type": "boolean", "default": false, "description": "After opening and waiting briefly for the page to render, return a compact accessibility snapshot with labels and refs." },
+                "waitMs": { "type": "integer", "minimum": 0, "maximum": 10000, "default": 1500, "description": "Milliseconds to wait before taking the follow-up snapshot (used only when snapshot is true)." }
             }),
             &[],
         ),
@@ -978,21 +980,26 @@ fn tools() -> Vec<Value> {
         tool(
             TOOL_CLICK,
             "Click element",
-            "Click an element by @ref or CSS selector.",
+            "Click an element by @ref or CSS selector. Pass snapshot: true to return a compact accessibility snapshot after clicking.",
             json!({
                 "selector": selector_schema(),
                 "newTab": { "type": "boolean", "default": false, "description": "Open link targets in a new tab after applying session setup." },
-                "human": { "type": "boolean", "default": false, "description": "Approach the target with seeded, curved mouse movement." }
+                "human": { "type": "boolean", "default": false, "description": "Approach the target with seeded, curved mouse movement." },
+                "snapshot": { "type": "boolean", "default": false, "description": "After clicking and waiting briefly for the page to settle, return a compact accessibility snapshot with labels and refs." },
+                "waitMs": { "type": "integer", "minimum": 0, "maximum": 10000, "default": 600, "description": "Milliseconds to wait before taking the follow-up snapshot (used only when snapshot is true)." }
             }),
             &["selector"],
         ),
         tool(
             TOOL_FILL,
             "Fill input",
-            "Clear and fill an input by @ref or CSS selector.",
+            "Clear and fill an input by @ref or CSS selector. Pass pressEnter: true to submit/search and snapshot: true to return a compact accessibility snapshot in one call.",
             json!({
                 "selector": selector_schema(),
-                "text": { "type": "string", "description": "Text to fill." }
+                "text": { "type": "string", "description": "Text to fill." },
+                "pressEnter": { "type": "boolean", "default": false, "description": "Press Enter right after filling (useful for search boxes and prompt pickers)." },
+                "snapshot": { "type": "boolean", "default": false, "description": "After filling (and optional Enter) and waiting briefly for the page to settle, return a compact accessibility snapshot with labels and refs." },
+                "waitMs": { "type": "integer", "minimum": 0, "maximum": 10000, "default": 600, "description": "Milliseconds to wait before taking the follow-up snapshot (used only when snapshot is true)." }
             }),
             &["selector", "text"],
         ),
@@ -1011,16 +1018,42 @@ fn tools() -> Vec<Value> {
         tool(
             TOOL_PRESS,
             "Press key",
-            "Press a key at the current focus.",
+            "Press a key at the current focus. Pass snapshot: true to return a compact accessibility snapshot after pressing.",
             json!({
-                "key": { "type": "string", "description": "Key name such as Enter, Tab, or Control+a." }
+                "key": { "type": "string", "description": "Key name such as Enter, Tab, or Control+a." },
+                "snapshot": { "type": "boolean", "default": false, "description": "After pressing and waiting briefly for the page to settle, return a compact accessibility snapshot with labels and refs." },
+                "waitMs": { "type": "integer", "minimum": 0, "maximum": 10000, "default": 600, "description": "Milliseconds to wait before taking the follow-up snapshot (used only when snapshot is true)." }
             }),
             &["key"],
         ),
-        tool(TOOL_HOVER, "Hover element", "Hover an element.", json!({ "selector": selector_schema() }), &["selector"]),
-        tool(TOOL_FOCUS, "Focus element", "Focus an element.", json!({ "selector": selector_schema() }), &["selector"]),
-        tool(TOOL_CHECK, "Check element", "Check a checkbox or switch.", json!({ "selector": selector_schema() }), &["selector"]),
-        tool(TOOL_UNCHECK, "Uncheck element", "Uncheck a checkbox or switch.", json!({ "selector": selector_schema() }), &["selector"]),
+        tool(
+            TOOL_HOVER,
+            "Hover element",
+            "Hover an element.",
+            json!({ "selector": selector_schema() }),
+            &["selector"],
+        ),
+        tool(
+            TOOL_FOCUS,
+            "Focus element",
+            "Focus an element.",
+            json!({ "selector": selector_schema() }),
+            &["selector"],
+        ),
+        tool(
+            TOOL_CHECK,
+            "Check element",
+            "Check a checkbox or switch.",
+            json!({ "selector": selector_schema() }),
+            &["selector"],
+        ),
+        tool(
+            TOOL_UNCHECK,
+            "Uncheck element",
+            "Uncheck a checkbox or switch.",
+            json!({ "selector": selector_schema() }),
+            &["selector"],
+        ),
         tool(
             TOOL_SELECT,
             "Select options",
@@ -2974,6 +3007,11 @@ fn open_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
 
 fn call_open(arguments: &Value) -> Result<Value, ProtocolError> {
     let args = open_args(arguments)?;
+    if optional_bool(arguments, "snapshot")?.unwrap_or(false)
+        && args.first().map(String::as_str) == Some("open")
+    {
+        return call_action_with_followup_wait(arguments, args, false, 1500);
+    }
     call_cli_tool(arguments, args, None)
 }
 
@@ -3161,11 +3199,16 @@ fn click_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
 }
 
 fn call_click(arguments: &Value) -> Result<Value, ProtocolError> {
-    call_cli_tool(arguments, click_command_args(arguments)?, None)
+    call_action_with_followup(arguments, click_command_args(arguments)?, false)
 }
 
 fn call_fill(arguments: &Value) -> Result<Value, ProtocolError> {
-    call_cli_tool(arguments, text_command_args(arguments, "fill")?, None)
+    let press_enter = optional_bool(arguments, "pressEnter")?.unwrap_or(false);
+    call_action_with_followup(
+        arguments,
+        text_command_args(arguments, "fill")?,
+        press_enter,
+    )
 }
 
 fn call_type(arguments: &Value) -> Result<Value, ProtocolError> {
@@ -3192,7 +3235,114 @@ fn text_command_args(arguments: &Value, command: &str) -> Result<Vec<String>, Pr
 
 fn call_press(arguments: &Value) -> Result<Value, ProtocolError> {
     let key = required_string(arguments, "key")?;
-    call_cli_tool(arguments, vec!["press".to_string(), key], None)
+    call_action_with_followup(arguments, vec!["press".to_string(), key], false)
+}
+
+fn call_action_with_followup(
+    arguments: &Value,
+    primary: Vec<String>,
+    press_enter: bool,
+) -> Result<Value, ProtocolError> {
+    call_action_with_followup_wait(arguments, primary, press_enter, 600)
+}
+
+fn call_action_with_followup_wait(
+    arguments: &Value,
+    primary: Vec<String>,
+    press_enter: bool,
+    default_wait_ms: u64,
+) -> Result<Value, ProtocolError> {
+    let take_snapshot = optional_bool(arguments, "snapshot")?.unwrap_or(false);
+    let wait_ms = optional_u64(arguments, "waitMs")?
+        .unwrap_or(default_wait_ms)
+        .min(10_000);
+    if !press_enter && !take_snapshot {
+        return call_cli_tool(arguments, primary, None);
+    }
+
+    validate_arguments_object(arguments)?;
+    let session = optional_string(arguments, "session")?;
+    let timeout_ms = optional_timeout(arguments)?;
+    let mut commands = vec![primary];
+    if press_enter {
+        commands.push(vec!["press".to_string(), "Enter".to_string()]);
+    }
+    if take_snapshot {
+        if wait_ms > 0 {
+            commands.push(vec!["wait".to_string(), wait_ms.to_string()]);
+        }
+        // Compact tree with interactive=false (omit -i) so field labels, options, and errors reach the model.
+        commands.push(vec!["snapshot".to_string(), "-c".to_string()]);
+    }
+    let stdin = serde_json::to_string(&commands)
+        .map_err(|e| ProtocolError::invalid_params(format!("commands encode error: {}", e)))?;
+    let cli_args = cli_tool_args(
+        arguments,
+        vec!["batch".to_string(), "--bail".to_string()],
+        session.as_deref(),
+    )?;
+    let flags = crate::flags::try_parse_flags(&cli_args).map_err(ProtocolError::invalid_params)?;
+    if !crate::validation::is_valid_session_name(&flags.session) {
+        return Err(ProtocolError::invalid_params(
+            crate::validation::session_name_error(&flags.session),
+        ));
+    }
+    let run = run_cli(&cli_args, Some(stdin), timeout_ms).map_err(|e| {
+        ProtocolError::invalid_params(format!("Failed to run agent-browser: {}", e))
+    })?;
+    Ok(merge_compound_batch_result(run, press_enter))
+}
+
+fn merge_compound_batch_result(run: CliRun, press_enter: bool) -> Value {
+    let Ok(Value::Array(steps)) = serde_json::from_str::<Value>(run.stdout.trim()) else {
+        return tool_result_from_run(run);
+    };
+    if let Some(failed) = steps
+        .iter()
+        .find(|s| s.get("success").and_then(Value::as_bool) != Some(true))
+    {
+        let err_msg = failed
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("Browser action failed");
+        let merged = json!({ "success": false, "error": err_msg });
+        return tool_result_from_run(CliRun {
+            exit_code: Some(1),
+            stdout: merged.to_string(),
+            stderr: run.stderr,
+        });
+    }
+    let mut data = serde_json::Map::new();
+    if let Some(first) = steps
+        .first()
+        .and_then(|s| s.get("result"))
+        .and_then(Value::as_object)
+    {
+        for (k, v) in first {
+            data.insert(k.clone(), v.clone());
+        }
+    }
+    if press_enter {
+        data.insert("pressedEnter".to_string(), Value::Bool(true));
+    }
+    if let Some(last) = steps
+        .last()
+        .and_then(|s| s.get("result"))
+        .and_then(Value::as_object)
+    {
+        if let Some(snap) = last.get("snapshot") {
+            data.insert("snapshot".to_string(), snap.clone());
+        }
+        if let Some(origin) = last.get("origin") {
+            data.insert("origin".to_string(), origin.clone());
+        }
+    }
+    let merged = json!({ "success": true, "data": Value::Object(data) });
+    tool_result_from_run(CliRun {
+        exit_code: Some(0),
+        stdout: merged.to_string(),
+        stderr: run.stderr,
+    })
 }
 
 fn call_drag(arguments: &Value) -> Result<Value, ProtocolError> {
@@ -4383,7 +4533,15 @@ fn append_common_global_args(
                 args.push("--restore".to_string());
             }
         } else if let Some(key) = restore.as_str() {
-            args.push(format!("--restore={}", key));
+            match key.trim().to_ascii_lowercase().as_str() {
+                "true" => {
+                    return Err(ProtocolError::invalid_params(
+                        "restore must be a boolean or a saved session name, not the string \"true\" (omit restore when using an already-opened session)",
+                    ));
+                }
+                "false" | "" => {}
+                _ => args.push(format!("--restore={}", key)),
+            }
         } else {
             return Err(ProtocolError::invalid_params(
                 "restore must be a boolean or string",
@@ -4568,6 +4726,63 @@ fn append_timeout_message(stderr: String, timeout_ms: u64) -> String {
     }
 }
 
+/// Trim redundant metadata from MCP `structuredContent` (without changing `--json` CLI output):
+/// - Drop `refs` when `snapshot` already lists every `[ref=eXX]` inline in the accessibility tree.
+/// - Drop steady-state `lifecycle` when the browser was simply reused without launching/restarting.
+/// - Drop empty `removedRefs: []`.
+fn slim_mcp_data_object(obj: &mut serde_json::Map<String, Value>, success: bool) {
+    let has_inline_snapshot = obj
+        .get("snapshot")
+        .map(|s| s.is_string() || s.get("kind").and_then(Value::as_str) == Some("full"))
+        .unwrap_or(false);
+    if has_inline_snapshot {
+        obj.remove("refs");
+        if let Some(snap_obj) = obj.get_mut("snapshot").and_then(Value::as_object_mut) {
+            if snap_obj.get("kind").and_then(Value::as_str) == Some("full") {
+                snap_obj.remove("refs");
+            }
+        }
+    }
+    if obj
+        .get("removedRefs")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+    {
+        obj.remove("removedRefs");
+    }
+    if success {
+        let steady_state = obj
+            .get("lifecycle")
+            .and_then(Value::as_object)
+            .is_some_and(|lc| {
+                lc.get("launched").and_then(Value::as_bool) == Some(false)
+                    && lc.get("relaunchedBrowser").and_then(Value::as_bool) != Some(true)
+                    && lc.get("restartedBackground").and_then(Value::as_bool) != Some(true)
+            });
+        if steady_state {
+            obj.remove("lifecycle");
+        }
+    }
+}
+
+fn slim_mcp_response(value: &Value, success: bool) -> Value {
+    let mut slim = value.clone();
+    if let Some(data) = slim.get_mut("data").and_then(Value::as_object_mut) {
+        slim_mcp_data_object(data, success);
+    } else if let Some(steps) = slim.as_array_mut() {
+        for step in steps {
+            let step_ok = step
+                .get("success")
+                .and_then(Value::as_bool)
+                .unwrap_or(success);
+            if let Some(res) = step.get_mut("result").and_then(Value::as_object_mut) {
+                slim_mcp_data_object(res, step_ok);
+            }
+        }
+    }
+    slim
+}
+
 /// Convert CLI output into an MCP tool result.
 fn tool_result_from_run(run: CliRun) -> Value {
     let parsed = serde_json::from_str::<Value>(run.stdout.trim()).ok();
@@ -4588,10 +4803,11 @@ fn tool_result_from_run(run: CliRun) -> Value {
         }
     }
 
+    let slim_parsed = parsed.as_ref().map(|v| slim_mcp_response(v, success));
     let mut structured_content = json!({
         "exitCode": run.exit_code,
         "stderr": run.stderr,
-        "response": parsed,
+        "response": slim_parsed,
     });
     if parsed.is_none() {
         structured_content["stdout"] = json!(run.stdout);
@@ -6765,6 +6981,112 @@ mod tests {
     fn initialize_defaults_to_latest_protocol_version() {
         let result = initialize_result(None, &McpConfig::default());
         assert_eq!(result["protocolVersion"], PROTOCOL_VERSION);
+    }
+
+    #[test]
+    fn slim_mcp_response_drops_redundant_refs_and_steady_lifecycle() {
+        let raw = json!({
+            "success": true,
+            "data": {
+                "snapshot": "- button \"OK\" [ref=e1]",
+                "origin": "https://example.com",
+                "refs": { "e1": { "role": "button", "name": "OK" } },
+                "removedRefs": [],
+                "lifecycle": {
+                    "launched": false,
+                    "relaunchedBrowser": false,
+                    "restartedBackground": false,
+                    "reused": true
+                }
+            }
+        });
+        let slim = slim_mcp_response(&raw, true);
+        let data = slim["data"].as_object().unwrap();
+        assert_eq!(data["snapshot"], "- button \"OK\" [ref=e1]");
+        assert_eq!(data["origin"], "https://example.com");
+        assert!(!data.contains_key("refs"));
+        assert!(!data.contains_key("removedRefs"));
+        assert!(!data.contains_key("lifecycle"));
+
+        // Fresh launch keeps lifecycle metadata.
+        let launch_raw = json!({
+            "success": true,
+            "data": {
+                "url": "https://example.com",
+                "lifecycle": { "launched": true, "reused": false }
+            }
+        });
+        let launch_slim = slim_mcp_response(&launch_raw, true);
+        assert!(launch_slim["data"].get("lifecycle").is_some());
+    }
+
+    #[test]
+    fn merge_compound_batch_result_flattens_action_and_snapshot() {
+        let batch = json!([
+            {
+                "command": ["fill", "@e1", "--", "Worker"],
+                "success": true,
+                "result": {
+                    "filled": "@e1",
+                    "lifecycle": { "launched": false, "reused": true }
+                }
+            },
+            { "command": ["press", "Enter"], "success": true, "result": {} },
+            { "command": ["wait", "600"], "success": true, "result": {} },
+            {
+                "command": ["snapshot", "-c"],
+                "success": true,
+                "result": {
+                    "snapshot": "- menuitemradio \"Worker\" [ref=e2]",
+                    "origin": "https://example.com",
+                    "refs": { "e2": { "role": "menuitemradio", "name": "Worker" } }
+                }
+            }
+        ]);
+        let res = merge_compound_batch_result(
+            CliRun {
+                exit_code: Some(0),
+                stdout: batch.to_string(),
+                stderr: String::new(),
+            },
+            true,
+        );
+        assert_eq!(res["isError"], false);
+        let data = &res["structuredContent"]["response"]["data"];
+        assert_eq!(data["filled"], "@e1");
+        assert_eq!(data["pressedEnter"], true);
+        assert_eq!(data["snapshot"], "- menuitemradio \"Worker\" [ref=e2]");
+        assert!(data.get("refs").is_none());
+        assert!(data.get("lifecycle").is_none());
+        assert_eq!(res["structuredContent"]["stderr"], "");
+    }
+
+    #[test]
+    fn restore_rejects_boolean_string_true_and_keeps_real_session_keys() {
+        let err = cli_tool_args(
+            &json!({ "restore": "True", "url": "https://example.com" }),
+            vec!["open".to_string(), "https://example.com".to_string()],
+            Some("wd-session-1"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, -32602);
+        assert!(err.message.contains("omit restore"));
+
+        let args = cli_tool_args(
+            &json!({ "restore": "workday-dev", "url": "https://example.com" }),
+            vec!["open".to_string(), "https://example.com".to_string()],
+            Some("wd-session-1"),
+        )
+        .unwrap();
+        assert!(args.iter().any(|a| a == "--restore=workday-dev"));
+
+        let false_args = cli_tool_args(
+            &json!({ "restore": "false", "url": "https://example.com" }),
+            vec!["open".to_string(), "https://example.com".to_string()],
+            Some("wd-session-1"),
+        )
+        .unwrap();
+        assert!(!false_args.iter().any(|a| a.starts_with("--restore")));
     }
 }
 
