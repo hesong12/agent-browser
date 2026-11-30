@@ -329,7 +329,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Click an element by @ref or CSS selector, optionally with another mouse button or held modifier keys.",
+      "description": "Click an element by @ref or CSS selector, optionally with another mouse button or held modifier keys. Pass snapshot: true to return a compact accessibility snapshot after clicking.",
       "inputSchema": {
         "properties": {
           "button": {
@@ -369,6 +369,18 @@
           "session": {
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
             "type": "string"
+          },
+          "snapshot": {
+            "default": false,
+            "description": "After clicking and waiting briefly for the page to settle, return a compact accessibility snapshot with labels and refs.",
+            "type": "boolean"
+          },
+          "waitMs": {
+            "default": 600,
+            "description": "Milliseconds to wait before taking the follow-up snapshot (used only when snapshot is true).",
+            "maximum": 10000,
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
@@ -1234,9 +1246,14 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Clear and fill an input by @ref or CSS selector. Date, time, color and range inputs get the value set directly; a color input takes any CSS color Chrome accepts and stores it as #rrggbb. Fails for readonly, disabled or non-text elements; warns if the value is cut by maxlength or the page does not hold it afterwards. Chrome and Firefox.",
+      "description": "Clear and fill an input by @ref or CSS selector. Pass pressEnter: true to submit/search and snapshot: true to return a compact accessibility snapshot in one call. Date, time, color and range inputs get the value set directly; a color input takes any CSS color Chrome accepts and stores it as #rrggbb. Fails for readonly, disabled or non-text elements; warns if the value is cut by maxlength or the page does not hold it afterwards. Chrome and Firefox.",
       "inputSchema": {
         "properties": {
+          "pressEnter": {
+            "default": false,
+            "description": "Press Enter right after filling (useful for search boxes and prompt pickers).",
+            "type": "boolean"
+          },
           "selector": {
             "description": "Element @ref from snapshot, or a CSS selector.",
             "type": "string"
@@ -1245,9 +1262,21 @@
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
             "type": "string"
           },
+          "snapshot": {
+            "default": false,
+            "description": "After filling (and optional Enter) and waiting briefly for the page to settle, return a compact accessibility snapshot with labels and refs.",
+            "type": "boolean"
+          },
           "text": {
             "description": "Text to fill.",
             "type": "string"
+          },
+          "waitMs": {
+            "default": 600,
+            "description": "Milliseconds to wait before taking the follow-up snapshot (used only when snapshot is true).",
+            "maximum": 10000,
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
@@ -2511,6 +2540,11 @@
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
             "type": "string"
           },
+          "snapshot": {
+            "default": false,
+            "description": "After opening and waiting briefly for the page to render, return a compact accessibility snapshot with labels and refs.",
+            "type": "boolean"
+          },
           "timeoutMs": {
             "default": 120000,
             "description": "Maximum time to wait for this tool call.",
@@ -2520,6 +2554,13 @@
           "url": {
             "description": "URL to open. Omit to launch about:blank.",
             "type": "string"
+          },
+          "waitMs": {
+            "default": 1500,
+            "description": "Milliseconds to wait before taking the follow-up snapshot (used only when snapshot is true).",
+            "maximum": 10000,
+            "minimum": 0,
+            "type": "integer"
           },
           "webgpu": {
             "description": "Enable WebGPU (SwiftShader software Vulkan on Linux; no GPU required). Explicit true/false overrides AGENT_BROWSER_WEBGPU and config; omit to use those defaults.",
@@ -2706,7 +2747,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Press a key at the current focus.",
+      "description": "Press a key at the current focus. Pass snapshot: true to return a compact accessibility snapshot after pressing.",
       "inputSchema": {
         "properties": {
           "key": {
@@ -2716,6 +2757,18 @@
           "session": {
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
             "type": "string"
+          },
+          "snapshot": {
+            "default": false,
+            "description": "After pressing and waiting briefly for the page to settle, return a compact accessibility snapshot with labels and refs.",
+            "type": "boolean"
+          },
+          "waitMs": {
+            "default": 600,
+            "description": "Milliseconds to wait before taking the follow-up snapshot (used only when snapshot is true).",
+            "maximum": 10000,
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
