@@ -11296,6 +11296,28 @@ pub(crate) fn resolve_download_dest(path_str: &str) -> Result<(PathBuf, PathBuf)
     Ok((download_dir, dest))
 }
 
+/// What a download that did not finish tells the caller. The reply must not
+/// contain the word "timeout": `to_ai_friendly_error` turns any such message
+/// into "the page may still be loading or the element may not exist", which
+/// hid that the click had started no download at all (a link that only
+/// selects or opens an item looks the same as one that serves a file).
+fn download_wait_error(selector: &str, began: bool) -> String {
+    if began {
+        format!(
+            "A download began after clicking {selector} but did not finish within {} s.",
+            DOWNLOAD_WAIT_SECS
+        )
+    } else {
+        format!(
+            "Clicking {selector} started no download within {} s: no file began saving. \
+             The element is probably not a download link; look for the link or button that serves the file.",
+            DOWNLOAD_WAIT_SECS
+        )
+    }
+}
+
+const DOWNLOAD_WAIT_SECS: u64 = 30;
+
 async fn download_to_path(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let selector = cmd
         .get("selector")
@@ -11337,14 +11359,15 @@ async fn download_to_path(cmd: &Value, state: &mut DaemonState) -> Result<Value,
     );
 
     // Wait for download to complete
-    const DOWNLOAD_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(30);
+    const DOWNLOAD_TIMEOUT: tokio::time::Duration =
+        tokio::time::Duration::from_secs(DOWNLOAD_WAIT_SECS);
     let deadline = tokio::time::Instant::now() + DOWNLOAD_TIMEOUT;
     let mut downloaded_guid: Option<String> = None;
 
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return Err("Timeout waiting for download to complete".to_string());
+            return Err(download_wait_error(selector, downloaded_guid.is_some()));
         }
 
         match tokio::time::timeout(remaining, rx.recv()).await {
@@ -11386,7 +11409,7 @@ async fn download_to_path(cmd: &Value, state: &mut DaemonState) -> Result<Value,
             }
             Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
             Ok(Err(_)) => return Err("Event stream closed".to_string()),
-            Err(_) => return Err("Timeout waiting for download to complete".to_string()),
+            Err(_) => return Err(download_wait_error(selector, downloaded_guid.is_some())),
         }
     }
 
@@ -18666,6 +18689,18 @@ fn attach_tab_gone_data(resp: &mut Value, state: &DaemonState) {
 
 #[cfg(test)]
 mod tests {
+
+    /// A click that starts no download says so; the generic "page may still be
+    /// loading or the element may not exist" reply hid that for #6807.
+    #[test]
+    fn download_wait_error_survives_the_friendly_error_rewrite() {
+        for began in [false, true] {
+            let raw = download_wait_error("@e27", began);
+            assert_eq!(super::super::browser::to_ai_friendly_error(&raw), raw);
+        }
+        assert!(download_wait_error("@e27", false).contains("started no download"));
+        assert!(download_wait_error("@e27", true).contains("did not finish"));
+    }
     #[tokio::test]
     async fn firefox_dispatch_preserves_confirmation_until_confirmed_or_denied() {
         let mut state = DaemonState::new();
