@@ -117,6 +117,10 @@ Pointer commands inside an iframe that has a CSS transform can miss their target
 
 `type` focuses the element without clearing its current value. Printable characters are inserted as text; Enter, Tab, and line breaks use key events. Use `fill` to replace the current value.
 
+A segmented date (Month, Day and Year inputs whose ids end `dateSectionMonth-input`, `dateSectionDay-input`, `dateSectionYear-input`, as Workday renders it) is filled by `fill` on any one of its inputs with the whole date (`M/D/YYYY` or `YYYY-MM-DD`). The digits are typed as key presses from the Month section, and `fill` fails unless the widget then shows that date. This is Chrome only.
+
+MCP only: `agent_browser_press` takes `keys` (a list pressed in order, stopping at the first failure) instead of `key`, and `agent_browser_mouse_click` moves to `x`,`y`, presses and releases in one call and reports the element under the point as `hit`, so a click that lands on a covering layer is visible.
+
 On Firefox, `fill`, `type`, `check`, `uncheck`, and `select` run the same prechecks, refusal codes, and warnings as Chrome, and `select --by value|label` restricts matching. `check` and `uncheck` target the checkbox control itself rather than its label or wrapper, refuse covered checkboxes, and use a DOM click for hidden native checkboxes. `fill` and `type` return `dialogOpened: true` when interrupted by a page dialog.
 
 `upload` fails with `file_not_found` when a path does not exist and with `not_file_input` when the target is not a file input; relative paths resolve against the current directory. `diff snapshot` compares against the last snapshot taken on the tab with that snapshot's options, failing with `no_baseline` when there is none and `baseline_mismatch` when a named option differs.

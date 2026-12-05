@@ -1001,7 +1001,7 @@ fn tools() -> Vec<Value> {
         tool(
             TOOL_FILL,
             "Fill input",
-            "Clear and fill an input by @ref or CSS selector. Pass pressEnter: true to submit/search and snapshot: true to return a compact accessibility snapshot in one call. Date, time, color and range inputs get the value set directly; a color input takes any CSS color Chrome accepts and stores it as #rrggbb. Fails for readonly, disabled or non-text elements; warns if the value is cut by maxlength or the page does not hold it afterwards. A Workday-style date made of Month, Day and Year inputs (ids ending dateSectionMonth-input, dateSectionDay-input, dateSectionYear-input): fill any one of them with the whole date (M/D/YYYY or YYYY-MM-DD) and all three sections are filled. Chrome and Firefox.",
+            "Clear and fill an input by @ref or CSS selector. For a date shown as separate Month, Day and Year boxes (ids ending dateSectionMonth-input, dateSectionDay-input, dateSectionYear-input, as Workday renders it), fill any one box with the whole date (M/D/YYYY or YYYY-MM-DD; Chrome): all three boxes are typed and the call fails unless the date reads back; do not click or type into the boxes one by one. Pass pressEnter: true to submit/search and snapshot: true to return a compact accessibility snapshot in one call. Date, time, color and range inputs get the value set directly; a color input takes any CSS color Chrome accepts and stores it as #rrggbb. Fails for readonly, disabled or non-text elements; warns if the value is cut by maxlength or the page does not hold it afterwards. Chrome and Firefox.",
             json!({
                 "selector": selector_schema(),
                 "text": { "type": "string", "description": "Text to fill." },

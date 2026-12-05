@@ -5055,22 +5055,35 @@ async fn e2e_fill_segmented_date_fills_the_three_sections_of_that_date_only() {
     )
     .await;
     assert_success(&resp);
-    let section = |prefix: &str, part: &str| {
-        format!("<input id='{prefix}-dateSection{part}-input' data-automation-id='dateSection{part}-input'>")
+    // Two dates shaped like Workday's: number inputs that take key presses only
+    // (no text insertion), move on when a section is full, and report the date
+    // in a hidden element.
+    let widget = |w: &str| {
+        format!(
+            "<div id='hiddenDateValueId-{w}'>current value is MM/DD/YYYY</div>\
+             <div id='{w}' data-automation-id='dateInputWrapper'>\
+             <input type='number' id='{w}-dateSectionMonth-input' data-automation-id='dateSectionMonth-input'>\
+             <input type='number' id='{w}-dateSectionDay-input' data-automation-id='dateSectionDay-input'>\
+             <input type='number' id='{w}-dateSectionYear-input' data-automation-id='dateSectionYear-input'></div>"
+        )
     };
+    let script = "const max=[2,2,4];\
+        function wire(w){const ins=[...document.querySelectorAll('div[id='+w+'] input')];\
+        ins.forEach((el,i)=>el.addEventListener('keydown',e=>{if(/^[0-9]$/.test(e.key)){e.preventDefault();\
+        el.value=el.value+e.key;if(el.value.length>=max[i]&&ins[i+1])ins[i+1].focus();\
+        const v=ins.map(x=>x.value);document.getElementById('hiddenDateValueId-'+w).textContent=\
+        v.every(x=>x!=='')?'current value is '+v.map(Number).join('/'):'current value is MM/DD/YYYY';}}));}\
+        wire('a');wire('b');";
     let html = format!(
-        "data:text/html,<html><body>{}{}{}{}{}{}</body></html>",
-        section("a", "Month"),
-        section("a", "Day"),
-        section("a", "Year"),
-        section("b", "Month"),
-        section("b", "Day"),
-        section("b", "Year")
+        "data:text/html,<html><body>{}{}<script>{}</script></body></html>",
+        widget("a"),
+        widget("b"),
+        script
     );
     let resp = execute_command(&json!({ "id": "n", "action": "navigate", "url": html }), &mut state).await;
     assert_success(&resp);
     let resp = execute_command(
-        &json!({ "id": "x", "action": "fill", "selector": "#a-dateSectionDay-input", "value": "3/15/2027" }),
+        &json!({ "id": "x", "action": "fill", "selector": "[id='a-dateSectionDay-input']", "value": "3/15/2027" }),
         &mut state,
     )
     .await;

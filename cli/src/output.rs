@@ -2542,6 +2542,10 @@ Date, time, color and range inputs get the value set directly (for example 2024-
 a value the input would reject fails with malformed_value, and a range value inside
 its bounds is snapped to the step as the browser does, with a warning. A color input
 takes any CSS color Chrome accepts (#fff, red, rgb(1, 2, 3)) and stores it as #rrggbb.
+A segmented date made of Month, Day and Year inputs (ids ending dateSectionMonth-input,
+dateSectionDay-input, dateSectionYear-input, as Workday renders it): fill any one of them with
+the whole date (M/D/YYYY or YYYY-MM-DD). The digits are typed as key presses from the Month
+section, and the command fails unless the widget then shows that date. Chrome only.
 Readonly and disabled fields, and elements that can never take text (select, option, button, a label without a control, checkbox,
 radio, file, hidden, image, button, submit, reset), are refused before anything changes, with a code of
 read_only, disabled or not_editable. A label stands for its control.
