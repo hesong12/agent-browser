@@ -9332,8 +9332,46 @@ async fn handle_fill(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         state.timeout_ms(cmd),
     )
     .await?;
+    if let Some(parts) = forms::parse_date_parts(value) {
+        if forms::is_date_section(&mut control).await? {
+            fill_segmented_date(&mgr.client, &session_id, &mut control, &parts).await?;
+            return Ok(json!({ "filled": selector }));
+        }
+    }
     let outcome = Box::pin(forms::fill(&mut control, value)).await?;
     Ok(form_response(state, json!({ "filled": selector }), outcome))
+}
+
+/// Fills the three sections of a Workday segmented date by typing its digits
+/// as key presses from the Month section, then fails unless the widget shows
+/// the date that was asked for.
+async fn fill_segmented_date(
+    client: &super::cdp::client::CdpClient,
+    session_id: &str,
+    control: &mut interaction::CdpControl<'_>,
+    parts: &(String, String, String),
+) -> Result<(), String> {
+    forms::focus_date_month(control).await?;
+    for digit in format!("{}{}{}", parts.0, parts.1, parts.2).chars() {
+        interaction::press_key(client, session_id, &digit.to_string()).await?;
+    }
+    let want = json!([
+        parts.0.parse::<u32>().unwrap_or(0),
+        parts.1.parse::<u32>().unwrap_or(0),
+        parts.2.parse::<u32>().unwrap_or(0)
+    ]);
+    let mut shown = Value::Null;
+    for _ in 0..10 {
+        shown = forms::read_date(control).await?;
+        if shown == want {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+    Err(format!(
+        "the date shows [month, day, year] {} after typing {}/{}/{}",
+        shown, parts.0, parts.1, parts.2
+    ))
 }
 
 /// Response of a text action: a dialog that opened is reported in the data,

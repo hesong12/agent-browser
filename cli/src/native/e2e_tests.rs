@@ -5047,6 +5047,46 @@ async fn e2e_form_actions_keep_field_that_turns_readonly_on_focus() {
 
 #[tokio::test]
 #[ignore]
+async fn e2e_fill_segmented_date_fills_the_three_sections_of_that_date_only() {
+    let mut state = DaemonState::new();
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let section = |prefix: &str, part: &str| {
+        format!("<input id='{prefix}-dateSection{part}-input' data-automation-id='dateSection{part}-input'>")
+    };
+    let html = format!(
+        "data:text/html,<html><body>{}{}{}{}{}{}</body></html>",
+        section("a", "Month"),
+        section("a", "Day"),
+        section("a", "Year"),
+        section("b", "Month"),
+        section("b", "Day"),
+        section("b", "Year")
+    );
+    let resp = execute_command(&json!({ "id": "n", "action": "navigate", "url": html }), &mut state).await;
+    assert_success(&resp);
+    let resp = execute_command(
+        &json!({ "id": "x", "action": "fill", "selector": "#a-dateSectionDay-input", "value": "3/15/2027" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let held = evaluate_value(
+        &mut state,
+        "['a','b'].map(p => ['Month','Day','Year'].map(s => document.getElementById(p + '-dateSection' + s + '-input').value).join('/')).join(' ')",
+    )
+    .await;
+    assert_eq!(held, "03/15/2027 //");
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
+#[tokio::test]
+#[ignore]
 async fn e2e_fill_color_accepts_every_value_chrome_accepts() {
     let mut state = DaemonState::new();
     let resp = execute_command(

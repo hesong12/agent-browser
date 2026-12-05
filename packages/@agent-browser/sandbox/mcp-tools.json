@@ -1246,7 +1246,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Clear and fill an input by @ref or CSS selector. Pass pressEnter: true to submit/search and snapshot: true to return a compact accessibility snapshot in one call. Date, time, color and range inputs get the value set directly; a color input takes any CSS color Chrome accepts and stores it as #rrggbb. Fails for readonly, disabled or non-text elements; warns if the value is cut by maxlength or the page does not hold it afterwards. Chrome and Firefox.",
+      "description": "Clear and fill an input by @ref or CSS selector. Pass pressEnter: true to submit/search and snapshot: true to return a compact accessibility snapshot in one call. Date, time, color and range inputs get the value set directly; a color input takes any CSS color Chrome accepts and stores it as #rrggbb. Fails for readonly, disabled or non-text elements; warns if the value is cut by maxlength or the page does not hold it afterwards. A Workday-style date made of Month, Day and Year inputs (ids ending dateSectionMonth-input, dateSectionDay-input, dateSectionYear-input): fill any one of them with the whole date (M/D/YYYY or YYYY-MM-DD) and all three sections are filled. Chrome and Firefox.",
       "inputSchema": {
         "properties": {
           "pressEnter": {
@@ -2160,6 +2160,49 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
+      "description": "Move to finite viewport coordinates and click there (move, press, release in one call). The reply names the element under the point, so a click on a covering layer is visible. Prefer agent_browser_click with a ref when the target has one.",
+      "inputSchema": {
+        "properties": {
+          "button": {
+            "default": "left",
+            "description": "Mouse button. Defaults to left.",
+            "enum": [
+              "left",
+              "right",
+              "middle",
+              "back",
+              "forward"
+            ],
+            "type": "string"
+          },
+          "session": {
+            "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
+            "type": "string"
+          },
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "x",
+          "y"
+        ],
+        "type": "object"
+      },
+      "name": "agent_browser_mouse_click",
+      "profiles": [
+        "mobile"
+      ],
+      "title": "Mouse click"
+    },
+    {
+      "annotations": {
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
       "description": "Press a mouse button.",
       "inputSchema": {
         "properties": {
@@ -2754,6 +2797,13 @@
             "description": "Key name such as Enter, Tab, or Control+a.",
             "type": "string"
           },
+          "keys": {
+            "description": "Keys pressed in order, instead of key (for example [\"Tab\", \"Tab\", \"Enter\"]). Stops at the first key that fails.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "session": {
             "description": "Isolated browser session name: Unicode letters, numbers, hyphens, and underscores.",
             "type": "string"
@@ -2771,9 +2821,6 @@
             "type": "integer"
           }
         },
-        "required": [
-          "key"
-        ],
         "type": "object"
       },
       "name": "agent_browser_press",

@@ -79,6 +79,7 @@ const TOOL_MOUSE_MOVE: &str = "agent_browser_mouse_move";
 const TOOL_MOUSE_DOWN: &str = "agent_browser_mouse_down";
 const TOOL_MOUSE_UP: &str = "agent_browser_mouse_up";
 const TOOL_MOUSE_WHEEL: &str = "agent_browser_mouse_wheel";
+const TOOL_MOUSE_CLICK: &str = "agent_browser_mouse_click";
 const TOOL_SET_VIEWPORT: &str = "agent_browser_set_viewport";
 const TOOL_SET_DEVICE: &str = "agent_browser_set_device";
 const TOOL_SET_GEO: &str = "agent_browser_set_geo";
@@ -511,6 +512,7 @@ const MOBILE_PROFILE_TOOLS: &[&str] = &[
     TOOL_MOUSE_DOWN,
     TOOL_MOUSE_UP,
     TOOL_MOUSE_WHEEL,
+    TOOL_MOUSE_CLICK,
     TOOL_SET_VIEWPORT,
     TOOL_SET_DEVICE,
     TOOL_SET_GEO,
@@ -999,7 +1001,7 @@ fn tools() -> Vec<Value> {
         tool(
             TOOL_FILL,
             "Fill input",
-            "Clear and fill an input by @ref or CSS selector. Pass pressEnter: true to submit/search and snapshot: true to return a compact accessibility snapshot in one call. Date, time, color and range inputs get the value set directly; a color input takes any CSS color Chrome accepts and stores it as #rrggbb. Fails for readonly, disabled or non-text elements; warns if the value is cut by maxlength or the page does not hold it afterwards. Chrome and Firefox.",
+            "Clear and fill an input by @ref or CSS selector. Pass pressEnter: true to submit/search and snapshot: true to return a compact accessibility snapshot in one call. Date, time, color and range inputs get the value set directly; a color input takes any CSS color Chrome accepts and stores it as #rrggbb. Fails for readonly, disabled or non-text elements; warns if the value is cut by maxlength or the page does not hold it afterwards. A Workday-style date made of Month, Day and Year inputs (ids ending dateSectionMonth-input, dateSectionDay-input, dateSectionYear-input): fill any one of them with the whole date (M/D/YYYY or YYYY-MM-DD) and all three sections are filled. Chrome and Firefox.",
             json!({
                 "selector": selector_schema(),
                 "text": { "type": "string", "description": "Text to fill." },
@@ -1027,10 +1029,11 @@ fn tools() -> Vec<Value> {
             "Press a key at the current focus. Pass snapshot: true to return a compact accessibility snapshot after pressing.",
             json!({
                 "key": { "type": "string", "description": "Key name such as Enter, Tab, or Control+a." },
+                "keys": { "type": "array", "items": { "type": "string" }, "description": "Keys pressed in order, instead of key (for example [\"Tab\", \"Tab\", \"Enter\"]). Stops at the first key that fails." },
                 "snapshot": { "type": "boolean", "default": false, "description": "After pressing and waiting briefly for the page to settle, return a compact accessibility snapshot with labels and refs." },
                 "waitMs": { "type": "integer", "minimum": 0, "maximum": 10000, "default": 600, "description": "Milliseconds to wait before taking the follow-up snapshot (used only when snapshot is true)." }
             }),
-            &["key"],
+            &[],
         ),
         tool(TOOL_HOVER, "Hover element", "Hover an element.", json!({ "selector": selector_schema() }), &["selector"]),
         tool(TOOL_FOCUS, "Focus element", "Focus an element.", json!({ "selector": selector_schema() }), &["selector"]),
@@ -1311,6 +1314,17 @@ fn parity_tools() -> Vec<Value> {
             "Scroll with finite wheel deltas, including fractional CSS pixels, at the current pointer, initially (0,0). Call agent_browser_mouse_move first to target another location.",
             json!({ "dy": number_schema(), "dx": number_schema() }),
             &["dy"],
+        ),
+        tool(
+            TOOL_MOUSE_CLICK,
+            "Mouse click",
+            "Move to finite viewport coordinates and click there (move, press, release in one call). The reply names the element under the point, so a click on a covering layer is visible. Prefer agent_browser_click with a ref when the target has one.",
+            json!({
+                "x": number_schema(),
+                "y": number_schema(),
+                "button": mouse_button_schema()
+            }),
+            &["x", "y"],
         ),
         tool(
             TOOL_SET_VIEWPORT,
@@ -2632,6 +2646,7 @@ fn call_tool(params: Option<&Value>, config: &McpConfig) -> Result<Value, Protoc
         TOOL_MOUSE_DOWN => call_mouse_button(arguments, "down"),
         TOOL_MOUSE_UP => call_mouse_button(arguments, "up"),
         TOOL_MOUSE_WHEEL => call_mouse_wheel(arguments),
+        TOOL_MOUSE_CLICK => call_mouse_click(arguments),
         TOOL_SET_VIEWPORT => call_set_viewport(arguments),
         TOOL_SET_DEVICE => call_one_string(arguments, "set device", "device"),
         TOOL_SET_GEO => call_set_geo(arguments),
@@ -3521,8 +3536,103 @@ fn text_command_args(arguments: &Value, command: &str) -> Result<Vec<String>, Pr
 }
 
 fn call_press(arguments: &Value) -> Result<Value, ProtocolError> {
-    let (args, literal_start) = one_string_args(arguments, "press", "key")?;
-    call_action_with_followup_at(arguments, args, literal_start, false, 600)
+    let keys = optional_string_array(arguments, "keys")?;
+    if keys.is_some() && optional_value(arguments, "key")?.is_some() {
+        return Err(ProtocolError::invalid_params(
+            "pass either key or keys, not both",
+        ));
+    }
+    let Some(keys) = keys else {
+        let (args, literal_start) = one_string_args(arguments, "press", "key")?;
+        return call_action_with_followup_at(arguments, args, literal_start, false, 600);
+    };
+    let take_snapshot = optional_bool(arguments, "snapshot")?.unwrap_or(false);
+    let wait_ms = optional_u64(arguments, "waitMs")?.unwrap_or(600).min(10_000);
+    let mut commands: Vec<Vec<String>> = keys
+        .into_iter()
+        .map(|key| vec!["press".to_string(), "--".to_string(), key])
+        .collect();
+    if take_snapshot {
+        if wait_ms > 0 {
+            commands.push(vec!["wait".to_string(), wait_ms.to_string()]);
+        }
+        commands.push(vec!["snapshot".to_string(), "-c".to_string()]);
+    }
+    let run = run_batch_commands(arguments, &commands)?;
+    Ok(merge_batch_steps(run, |steps| {
+        let mut data = json!({ "pressed": step_results(steps, "pressed") });
+        if take_snapshot {
+            if let Some(snap) = steps
+                .last()
+                .and_then(|s| s.get("result"))
+                .and_then(|r| r.get("snapshot"))
+            {
+                data["snapshot"] = snap.clone();
+            }
+        }
+        data
+    }))
+}
+
+fn step_results(steps: &[Value], field: &str) -> Vec<Value> {
+    steps
+        .iter()
+        .filter_map(|s| s.get("result").and_then(|r| r.get(field)).cloned())
+        .collect()
+}
+
+/// Runs `commands` as one bail-on-first-failure batch in the call's session.
+fn run_batch_commands(
+    arguments: &Value,
+    commands: &[Vec<String>],
+) -> Result<CliRun, ProtocolError> {
+    validate_arguments_object(arguments)?;
+    let session = optional_string(arguments, "session")?;
+    let timeout_ms = optional_timeout(arguments)?;
+    let stdin = serde_json::to_string(commands)
+        .map_err(|e| ProtocolError::invalid_params(format!("commands encode error: {}", e)))?;
+    let cli_args = cli_tool_args_at(
+        arguments,
+        vec!["batch".to_string(), "--bail".to_string()],
+        None,
+        session.as_deref(),
+    )?;
+    let flags = crate::flags::try_parse_flags(&cli_args).map_err(ProtocolError::invalid_params)?;
+    if !crate::validation::is_valid_session_name(&flags.session) {
+        return Err(ProtocolError::invalid_params(
+            crate::validation::session_name_error(&flags.session),
+        ));
+    }
+    run_cli(&cli_args, Some(stdin), timeout_ms)
+        .map_err(|e| ProtocolError::invalid_params(format!("Failed to run agent-browser: {}", e)))
+}
+
+/// Folds a batch reply into one result: the first failing step's error as is,
+/// otherwise the data `build` makes from the steps.
+fn merge_batch_steps(run: CliRun, build: impl FnOnce(&[Value]) -> Value) -> Value {
+    let Ok(Value::Array(steps)) = serde_json::from_str::<Value>(run.stdout.trim()) else {
+        return tool_result_from_run(run);
+    };
+    if let Some(failed) = steps
+        .iter()
+        .find(|s| s.get("success").and_then(Value::as_bool) != Some(true))
+    {
+        let err_msg = failed
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("Browser action failed");
+        let merged = json!({ "success": false, "error": err_msg });
+        return tool_result_from_run(CliRun {
+            exit_code: Some(1),
+            stdout: merged.to_string(),
+            stderr: run.stderr,
+        });
+    }
+    tool_result_from_run(CliRun {
+        exit_code: Some(0),
+        stdout: json!({ "success": true, "data": build(&steps) }).to_string(),
+        stderr: run.stderr,
+    })
 }
 
 fn call_action_with_followup_at(
@@ -4028,6 +4138,51 @@ fn mouse_wheel_command_args(arguments: &Value) -> Result<Vec<String>, ProtocolEr
         args.push(dx);
     }
     Ok(args)
+}
+
+/// The element under a viewport point, described so a click that lands on a
+/// covering layer shows what it hit.
+fn element_at_point_script(x: &str, y: &str) -> String {
+    format!(
+        "(() => {{ const e = document.elementFromPoint({x}, {y}); if (!e) return 'nothing at this point'; \
+         const t = (e.getAttribute('aria-label') || e.innerText || '').trim().slice(0, 60); \
+         return e.tagName.toLowerCase() + (e.id ? '#' + e.id : '') + (t ? ' \"' + t + '\"' : ''); }})()"
+    )
+}
+
+fn mouse_click_commands(arguments: &Value) -> Result<Vec<Vec<String>>, ProtocolError> {
+    let x = required_number_string(arguments, "x")?;
+    let y = required_number_string(arguments, "y")?;
+    let button = optional_string(arguments, "button")?;
+    let mut down = vec!["mouse".to_string(), "down".to_string()];
+    let mut up = vec!["mouse".to_string(), "up".to_string()];
+    if let Some(button) = button {
+        down.push(button.clone());
+        up.push(button);
+    }
+    Ok(vec![
+        vec!["mouse".to_string(), "move".to_string(), x.clone(), y.clone()],
+        vec![
+            "eval".to_string(),
+            element_at_point_script(&x, &y),
+        ],
+        down,
+        up,
+    ])
+}
+
+fn call_mouse_click(arguments: &Value) -> Result<Value, ProtocolError> {
+    let commands = mouse_click_commands(arguments)?;
+    let run = run_batch_commands(arguments, &commands)?;
+    Ok(merge_batch_steps(run, |steps| {
+        let hit = steps
+            .get(1)
+            .and_then(|s| s.get("result"))
+            .and_then(|r| r.get("result"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        json!({ "clicked": true, "hit": hit })
+    }))
 }
 
 fn call_mouse_wheel(arguments: &Value) -> Result<Value, ProtocolError> {
@@ -5610,6 +5765,28 @@ mod tests {
         assert_eq!(command["steps"], 60);
         assert_eq!(command["inputMode"], "human");
         assert_eq!(command["seed"], 42);
+    }
+
+    #[test]
+    fn mouse_click_is_move_probe_down_up_and_each_step_parses() {
+        let commands = mouse_click_commands(&json!({"x": 10.5, "y": 20, "button": "right"})).unwrap();
+        assert_eq!(commands.len(), 4);
+        assert_eq!(commands[0], ["mouse", "move", "10.5", "20"]);
+        assert_eq!(commands[2], ["mouse", "down", "right"]);
+        assert_eq!(commands[3], ["mouse", "up", "right"]);
+        for step in &commands {
+            let flags = crate::flags::parse_flags(step);
+            assert!(crate::commands::parse_command(step, &flags).is_ok(), "{step:?}");
+        }
+        assert!(commands[1][1].contains("elementFromPoint(10.5, 20)"));
+        assert!(mouse_click_commands(&json!({"x": 1})).is_err());
+    }
+
+    #[test]
+    fn press_takes_key_or_keys_not_both_and_one_of_them() {
+        assert!(call_press(&json!({"key": "Enter", "keys": ["Tab"]})).is_err());
+        assert!(call_press(&json!({"keys": []})).is_err());
+        assert!(call_press(&json!({})).is_err());
     }
 
     #[test]

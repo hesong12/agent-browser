@@ -930,6 +930,87 @@ pub(crate) async fn fill(
     finish(fill_steps(control, value).await)
 }
 
+/// Whether the target is one section of a Workday segmented date.
+pub(crate) async fn is_date_section(control: &mut impl FormControl) -> Result<bool, String> {
+    bind_control(control).await.map_err(String::from)?;
+    let kind = control
+        .call(
+            &format!("function() {{ {RETARGET_JS} return {DATE_SECTION_KIND_JS}; }}"),
+            Vec::new(),
+        )
+        .await
+        .map_err(String::from)?;
+    Ok(kind.is_string())
+}
+
+/// Moves the focus to the Month section of the date the target belongs to.
+/// The sections take key events only: a value set by script or inserted as
+/// text is ignored by the page, so the caller types the digits as keys.
+pub(crate) async fn focus_date_month(control: &mut impl FormControl) -> Result<(), String> {
+    control
+        .bind(&format!(
+            "function() {{ {RETARGET_JS} return {DATE_SECTION_SIBLING_JS}('Month') || el; }}"
+        ))
+        .await
+        .map_err(String::from)?;
+    control
+        .call("function() { this.focus(); return true; }", Vec::new())
+        .await
+        .map_err(String::from)?;
+    Ok(())
+}
+
+/// What the date shows now as `[month, day, year]` numbers (null for an empty
+/// section): the widget's own hidden "current value is M/D/YYYY" text when it
+/// has one, else the three inputs.
+pub(crate) async fn read_date(control: &mut impl FormControl) -> Result<Value, String> {
+    let js = format!(
+        r#"function() {{
+        const own = /^(.*)dateSection(?:Month|Day|Year)-input$/.exec(this.id || '');
+        const part = (s) => document.getElementById(own[1] + 'dateSection' + s + '-input');
+        const wrapper = this.closest('[data-automation-id="dateInputWrapper"]');
+        const hidden = wrapper && document.getElementById('hiddenDateValueId-' + wrapper.id);
+        const m = hidden && /(\d+)\/(\d+)\/(\d+)/.exec(hidden.textContent || '');
+        if (m) return [Number(m[1]), Number(m[2]), Number(m[3])];
+        if (!own) return null;
+        return ['Month', 'Day', 'Year'].map((s) => part(s).value === '' ? null : Number(part(s).value));
+    }}"#
+    );
+    control.call(&js, Vec::new()).await.map_err(String::from)
+}
+
+/// The section a Workday date input is ("Month", "Day", "Year"), or null.
+const DATE_SECTION_KIND_JS: &str = r#"((m) => m ? m[1] : null)(
+    /dateSection(Month|Day|Year)-input$/.exec(el.id || '') || /^dateSection(Month|Day|Year)-input$/.exec(el.getAttribute('data-automation-id') || ''))"#;
+
+/// Looks up another section of the same date by the shared id prefix, so a
+/// second date on the page is never touched.
+const DATE_SECTION_SIBLING_JS: &str = r#"((section) => {
+    const own = /^(.*)dateSection(?:Month|Day|Year)-input$/.exec(el.id || '');
+    return own ? document.getElementById(own[1] + 'dateSection' + section + '-input') : null;
+})"#;
+
+/// Month, day and year text of `M/D/YYYY` (the US order Workday shows) or
+/// `YYYY-MM-DD`, zero padded to the section widths; None for anything else.
+pub(crate) fn parse_date_parts(value: &str) -> Option<(String, String, String)> {
+    let fields: Vec<&str> = value.trim().split(['/', '-', '.']).collect();
+    if fields.len() != 3 || fields.iter().any(|f| f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    let (y, m, d) = if fields[0].len() == 4 {
+        (fields[0], fields[1], fields[2])
+    } else if fields[2].len() == 4 {
+        (fields[2], fields[0], fields[1])
+    } else {
+        return None;
+    };
+    let (mn, dn): (u32, u32) = (m.parse().ok()?, d.parse().ok()?);
+    if !(1..=12).contains(&mn) || !(1..=31).contains(&dn) {
+        return None;
+    }
+    Some((format!("{mn:02}"), format!("{dn:02}"), y.to_string()))
+}
+
 async fn fill_steps(control: &mut impl FormControl, value: &str) -> Result<FormOutcome, CallError> {
     bind_control(control).await?;
     precheck(control, "fill").await?;
@@ -1880,6 +1961,19 @@ mod tests {
         // maxlength counts UTF-16 units.
         assert!(truncation_warning(&text_probe("", 2), "\u{1F600}").is_none());
         assert!(truncation_warning(&text_probe("", 1), "\u{1F600}").is_some());
+    }
+
+    #[test]
+    fn parse_date_parts_reads_us_and_iso_dates_and_nothing_else() {
+        let p = |v: &str| parse_date_parts(v);
+        let want = Some(("03".to_string(), "15".to_string(), "2027".to_string()));
+        assert_eq!(p("03/15/2027"), want);
+        assert_eq!(p("3/15/2027"), want);
+        assert_eq!(p("2027-03-15"), want);
+        assert_eq!(p(" 03-15-2027 "), want);
+        for bad in ["03", "2027", "13/01/2027", "03/32/2027", "03/15/27", "a/b/2027", ""] {
+            assert_eq!(p(bad), None, "{bad}");
+        }
     }
 
     #[test]
